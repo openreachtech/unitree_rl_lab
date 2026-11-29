@@ -20,6 +20,7 @@ parser.add_argument("--task", default="G1-FPM")
 parser.add_argument("--num_envs", type=int, default=512)
 parser.add_argument("--steps", type=int, default=3000)
 parser.add_argument("--difficulty", type=float, nargs=2, default=(0.2, 0.3))
+parser.add_argument("--gap_width", type=float, default=None, help="fixed gap width (m), e.g. 0.35 as in the paper")
 parser.add_argument("--out", required=True)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -44,6 +45,8 @@ gen = env_cfg.scene.terrain.terrain_generator
 gen.sub_terrains = {"gap": gen.sub_terrains["gap"]}
 gen.num_cols, gen.num_rows = 8, 1
 gen.difficulty_range = tuple(args.difficulty)
+if args.gap_width is not None:
+    gen.sub_terrains["gap"].gap_width_range = (args.gap_width, args.gap_width)
 env_cfg.scene.terrain.max_init_terrain_level = 0
 env_cfg.terminations.fell_into_hole.params["terrain_types"] = (0, 1, 2, 3, 4, 5, 6, 7)
 p = env_cfg.observations.foothold_patches.foothold_patches.params
@@ -110,7 +113,8 @@ with open(args.out, "w") as f:
                 f"{b / max(m, 1e-6):>10.3f}{int(h + b):>7}\n")
     tot_m = float(minutes.sum())
     tot_f = float(ends["fell_into_hole"].sum() + ends["bad_orientation"].sum())
+    tot_t = float(ends["time_out"].sum())
     f.write(f"total: {tot_m:.0f} min, {int(tot_f)} falls, {tot_f / tot_m:.3f} falls/min, "
-            f"time outs {int(ends['time_out'].sum())}\n")
+            f"time outs {int(tot_t)}, success (time out share) {tot_t / max(tot_t + tot_f, 1):.1%}\n")
 env.close()
 app.close()

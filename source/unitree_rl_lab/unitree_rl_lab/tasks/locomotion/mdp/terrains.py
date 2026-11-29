@@ -308,44 +308,49 @@ class HfRidgeSlopeTerrainCfg(HfTerrainBaseCfg):
 
 
 def gap_with_floor_terrain(difficulty: float, cfg: MeshGapWithFloorTerrainCfg):
-    """Concentric square gaps (moats) around the spawn platform, ``ring_width`` of solid ground
-    between them, a floor ``gap_depth`` down (a robot that steps in lands on something and the
-    height map sees a bottom). The last ring of ground runs out to the tile edge, so tiles join
-    on solid ground and a robot crosses a gap every ``gap + ring_width`` metres."""
+    """One circular gap around a round spawn platform (the paper's concentric gap), solid ground
+    from the gap out to the tile edge, and a floor ``gap_depth`` down (a robot that steps in lands
+    on something and the height map sees a bottom)."""
     gap = _lerp(cfg.gap_width_range, difficulty)
     depth = cfg.gap_depth
     cx, cy = 0.5 * cfg.size[0], 0.5 * cfg.size[1]
-    half_tile = 0.5 * min(cfg.size)
-    r = 0.5 * cfg.platform_width
-    meshes = [
-        _box((cfg.size[0], cfg.size[1], 0.05), (cx, cy, -depth - 0.025)),  # floor
-        _box((2 * r, 2 * r, depth), (cx, cy, -depth / 2)),  # spawn platform
-    ]
-    while True:
-        inner = r + gap
-        outer = inner + cfg.ring_width
-        if inner >= half_tile:
-            break
-        if outer + gap >= half_tile:  # no room for another gap: solid out to the tile edge
-            meshes += make_border(cfg.size, (2 * inner, 2 * inner), depth, [cx, cy, -depth / 2])
-            break
-        meshes += make_border((2 * outer, 2 * outer), (2 * inner, 2 * inner), depth, [cx, cy, -depth / 2])
-        r = outer
-    return meshes, np.array([cx, cy, 0.0])
+    r_in = 0.5 * cfg.platform_width
+    r_out = r_in + gap
+    n = cfg.sections  # a multiple of 8 puts a ray through each tile corner
+    platform = trimesh.creation.cylinder(radius=r_in, height=depth, sections=n)
+    platform.apply_translation((cx, cy, -depth / 2))
+    # ground from the circle r_out to the tile edge: quads between the circle and the square,
+    # matched by angle, plus the gap wall; top at z = 0, bottom at z = -depth
+    th = np.linspace(0.0, 2 * np.pi, n, endpoint=False)
+    c, s = np.cos(th), np.sin(th)
+    circle = np.stack([cx + r_out * c, cy + r_out * s], 1)
+    k = 1.0 / np.maximum(np.abs(c), np.abs(s))
+    square = np.stack([cx + 0.5 * cfg.size[0] * k * c, cy + 0.5 * cfg.size[1] * k * s], 1)
+    v = np.concatenate([np.c_[circle, np.zeros(n)], np.c_[square, np.zeros(n)], np.c_[circle, np.full(n, -depth)]])
+    i = np.arange(n)
+    j = (i + 1) % n
+    faces = np.concatenate([
+        np.stack([i, n + i, n + j], 1), np.stack([i, n + j, j], 1),  # top
+        np.stack([i, j, 2 * n + j], 1), np.stack([i, 2 * n + j, 2 * n + i], 1),  # gap wall
+    ])
+    ground = trimesh.Trimesh(vertices=v, faces=faces, process=False)
+    ground.fix_normals()
+    floor = _box((cfg.size[0], cfg.size[1], 0.05), (cx, cy, -depth - 0.025))
+    return [floor, platform, ground], np.array([cx, cy, 0.0])
 
 
 @configclass
 class MeshGapWithFloorTerrainCfg(SubTerrainBaseCfg):
-    """Concentric gaps around the spawn platform to step over, with a floor at ``gap_depth``."""
+    """One circular gap around the spawn platform to step over, with a floor at ``gap_depth``."""
 
     function = gap_with_floor_terrain
 
     gap_width_range: tuple[float, float] = (0.1, 0.5)
     """Gap width (m) at difficulty 0 and 1."""
-    ring_width: float = 1.0
-    """Solid ground between two gaps (m)."""
     platform_width: float = 2.5
+    """Diameter of the round spawn platform (m)."""
     gap_depth: float = 0.5
+    sections: int = 64
 
 
 def stepping_stones_terrain(difficulty: float, cfg: MeshSteppingStonesTerrainCfg):
