@@ -98,7 +98,7 @@ def main():
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
-    # foothold prediction model (G1-FPM): the one saved at or before this checkpoint
+    # foothold prediction model (G1-Fpm): the one saved at or before this checkpoint
     env.unwrapped.fpm_load_dir = os.path.dirname(resume_path)
     _it = re.search(r"model_(\d+)\.pt$", resume_path)
     env.unwrapped.fpm_load_iteration = int(_it.group(1)) if _it else None

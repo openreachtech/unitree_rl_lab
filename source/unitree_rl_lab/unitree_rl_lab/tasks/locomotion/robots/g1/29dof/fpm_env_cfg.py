@@ -1,4 +1,4 @@
-"""G1-FPM: perceptive locomotion with foothold-gated height patches (Heyrman et al., "Watch
+"""G1-Fpm: perceptive locomotion with foothold-gated height patches (Heyrman et al., "Watch
 Your Step", 2026, doc/papers/Watch_Your_Step_Anticipated_Perception_for_Humanoid_Locomotion.md).
 
 One task, trained from scratch (no phases), on top of the G1-GRU env stack:
@@ -15,8 +15,8 @@ One task, trained from scratch (no phases), on top of the G1-GRU env stack:
   iterations), then refit every 500.
 * **Network.** TCN actor (proprioception, 2 s) with the patches beside it; MLP critic over
   3 steps of privileged obs + the clean 1.6 x 1.0 m map + the patches (``G1FpmPPORunnerCfg``).
-* **Terrain.** 7 columns x 20 rows: rough | ridge slope | ridge stairs | boxes | concentric
-  gaps | stepping stones | square walls. Stock distance curriculum on every column, promoting at 3 m instead of half a tile.
+* **Terrain.** 7 columns x 20 rows: rough | ridge slope | ridge stairs | boxes | one circular
+  gap (forward commands only) | stepping stones | square walls. Stock distance curriculum on every column, promoting at 3 m instead of half a tile.
 * **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, no
   base-height term, foot clearance from the highest ground near each foot.
 * **Assist.** An upward force on the torso, 50 % of body weight, fading to 0 at mean terrain
@@ -244,6 +244,7 @@ class FpmEnvCfg(GruPhase1EnvCfg):
         # -- commands: vx up to 1.0 (the map is ~1 m of look-ahead); level curriculum from small
         cmd = self.commands.base_velocity
         cmd.limit_ranges = cmd.limit_ranges.replace(lin_vel_x=(-0.5, 1.0))
+        cmd.forward_only_types = (4,)  # gaps are crossed walking forward: vx only
 
         # -- curriculum: the stock rule on every column, promoting at 3 m instead of 4 (half a
         #    tile); logging of the FPM and the assist
@@ -275,6 +276,7 @@ class FpmPlayEnvCfg(FpmEnvCfg):
         gen.num_cols = len(gen.sub_terrains)
         gen.num_rows = 3
         self.terminations.fell_into_hole.params["terrain_types"] = (2, 3)
+        self.commands.base_velocity.forward_only_types = (2,)  # the gap column after the drop
         self.curriculum.terrain_levels = None
         self.scene.num_envs = 45
         self.scene.terrain.max_init_terrain_level = 2

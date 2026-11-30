@@ -211,7 +211,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
-    # foothold prediction model (G1-FPM): saved next to the checkpoints, reloaded on resume
+    # foothold prediction model (G1-Fpm): saved next to the checkpoints, reloaded on resume
     env.unwrapped.fpm_save_dir = log_dir
     env.unwrapped.fpm_load_dir = os.path.dirname(resume_path) if agent_cfg.resume else None
 

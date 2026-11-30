@@ -53,7 +53,7 @@ _TERM_RULES: dict[str, object] = {
     "foot_terrain_normal": ("index", [3, 4, 5, 0, 1, 2], [1, -1, 1, 1, -1, 1]),
     "foot_contact_force": "lr_pair",
     "knee_contact": "lr_pair",
-    # G1-FPM
+    # G1-Fpm
     "height_map_clean": "ray_grid",
     "foothold_patches": "foothold_patches",
 }

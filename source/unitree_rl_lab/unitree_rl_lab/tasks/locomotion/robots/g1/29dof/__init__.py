@@ -56,7 +56,7 @@ gym.register(
 )
 
 gym.register(
-    id="G1-FPM",
+    id="G1-Fpm",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
     disable_env_checker=True,
     kwargs={

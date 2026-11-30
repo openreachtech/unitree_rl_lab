@@ -5,7 +5,7 @@ G1-GRU-Phase3, after tsubame_isaac_env (feat/pos-target):
 * pyramid stairs whose tread narrows as the step height rises with difficulty
 * concentric circular walls standing on flat ground
 
-G1-FPM (Watch Your Step terrain suite, trimmed):
+G1-Fpm (Watch Your Step terrain suite, trimmed):
 
 * ridge stairs / ridge slope: up, then back down to the spawn level, in every heading,
   so one column covers both directions
@@ -229,7 +229,7 @@ class MeshThinWallTerrainCfg(SubTerrainBaseCfg):
 
 
 # ---------------------------------------------------------------------------
-# G1-FPM terrains. All keep the spawn platform at z = 0 and the tile edge at z = 0,
+# G1-Fpm terrains. All keep the spawn platform at z = 0 and the tile edge at z = 0,
 # so neighbouring tiles line up and "below the spawn level" only happens in a hole.
 # ---------------------------------------------------------------------------
 

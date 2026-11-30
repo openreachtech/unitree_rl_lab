@@ -1,4 +1,4 @@
-"""Gap-only evaluation of a G1-FPM checkpoint: how often does it fall, and under which command?
+"""Gap-only evaluation of a G1-Fpm checkpoint: how often does it fall, and under which command?
 
 Runs the policy headless on the concentric-gap terrain only (difficulty in --difficulty) and,
 per command class (forward / backward / lateral / slow, and turning or not), counts episode
@@ -16,10 +16,11 @@ from isaaclab.app import AppLauncher  # noqa: E402
 import cli_args  # noqa: E402
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--task", default="G1-FPM")
+parser.add_argument("--task", default="G1-Fpm")
 parser.add_argument("--num_envs", type=int, default=512)
 parser.add_argument("--steps", type=int, default=3000)
 parser.add_argument("--difficulty", type=float, nargs=2, default=(0.2, 0.3))
+parser.add_argument("--forward_only", action="store_true", help="forward commands only, as in training")
 parser.add_argument("--gap_width", type=float, default=None, help="fixed gap width (m), e.g. 0.35 as in the paper")
 parser.add_argument("--out", required=True)
 cli_args.add_rsl_rl_args(parser)
@@ -49,6 +50,7 @@ if args.gap_width is not None:
     gen.sub_terrains["gap"].gap_width_range = (args.gap_width, args.gap_width)
 env_cfg.scene.terrain.max_init_terrain_level = 0
 env_cfg.terminations.fell_into_hole.params["terrain_types"] = (0, 1, 2, 3, 4, 5, 6, 7)
+env_cfg.commands.base_velocity.forward_only_types = tuple(range(8)) if args.forward_only else ()
 p = env_cfg.observations.foothold_patches.foothold_patches.params
 p["debug_vis"] = False
 p["map_params"]["debug_vis"] = False

@@ -109,7 +109,7 @@ class TcnActorCriticCfg(RslRlPpoActorCriticRecurrentCfg):
 
 @configclass
 class G1FpmPPORunnerCfg(BasePPORunnerCfg):
-    """G1-FPM: TCN actor over proprioception + foothold height patches beside it,
+    """G1-Fpm: TCN actor over proprioception + foothold height patches beside it,
     MLP critic over 3 steps of privileged obs + the clean map + the actor's patches.
     Left-right symmetry augmentation through ``PPORecurrentSymmetry``."""
 
