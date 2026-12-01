@@ -118,6 +118,17 @@ def export_deploy_cfg(env: ManagerBasedRLEnv, log_dir, observation_renames: dict
             del term_cfg[_]
         cfg["observations"][obs_name] = term_cfg
 
+    # G1-Fpm: the foothold patches group follows the policy group in the actor input
+    if "foothold_patches" in env.observation_manager.active_terms:
+        term_cfg = env.observation_manager._group_obs_term_cfgs["foothold_patches"][0]
+        dim = env.observation_manager.group_obs_dim["foothold_patches"][0]
+        cfg["observations"]["foothold_patches"] = {
+            "params": term_cfg.func.deploy_params(),
+            "clip": list(term_cfg.clip),
+            "scale": [1.0] * dim,
+            "history_length": 1,
+        }
+
     if observation_renames:
         for old_name, new_name in observation_renames.items():
             _rename_observation_preserve_order(cfg["observations"], old_name, new_name)

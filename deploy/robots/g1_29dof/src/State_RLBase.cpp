@@ -4,6 +4,7 @@
 #include "isaaclab/envs/mdp/actions/joint_actions.h"
 #include "param.h"
 #include "CsvRecorder.h"
+#include "FootholdPatches.h"
 #include <algorithm>
 #include <array>
 
@@ -63,6 +64,7 @@ REGISTER_OBSERVATION(keyboard_velocity_commands)
         const float joy_cmd = joy_scale * (s > 0 ? hi[i] : -lo[i]) * s;
         cmd[i] = std::clamp(kb[i] + joy_cmd, lo[i], hi[i]);
     }
+    fpm::velocity_command = {cmd[0], cmd[1], cmd[2]};  // the FPM (foothold_patches) takes it too
     return cmd;
 }
 
@@ -74,8 +76,11 @@ State_RLBase::State_RLBase(int state_mode, std::string state_string)
     auto cfg = param::config["FSM"][state_string];
     auto policy_dir = param::parser_policy_dir(cfg["policy_dir"].as<std::string>());
 
+    auto deploy_cfg = YAML::LoadFile(policy_dir / "params" / "deploy.yaml");
+    if (auto fpm = deploy_cfg["observations"]["foothold_patches"]; fpm)  // G1-Fpm: model path in the policy dir
+        fpm["params"]["fpm"] = (policy_dir / fpm["params"]["fpm"].as<std::string>()).string();
     env = std::make_unique<isaaclab::ManagerBasedRLEnv>(
-        YAML::LoadFile(policy_dir / "params" / "deploy.yaml"),
+        deploy_cfg,
         std::make_shared<unitree::BaseArticulation<LowState_t::SharedPtr>>(FSMState::lowstate)
     );
     env->alg = std::make_unique<isaaclab::OrtRunner>(policy_dir / "exported" / "policy.onnx");

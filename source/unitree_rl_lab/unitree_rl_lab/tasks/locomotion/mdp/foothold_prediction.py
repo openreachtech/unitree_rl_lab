@@ -152,6 +152,22 @@ class FootholdPatches(ManagerTermBase):
         self._next_refit_step = self._refit_iters * self._steps_per_iter
         print(f"[FPM] loaded {best}")
 
+    def export_onnx(self, path: str) -> None:
+        """The FPM for deployment: ``x`` (1, 3 + 3 + 3 + 2 x joints; see ``_fpm_input``) ->
+        ``footholds`` (1, 4), the next two footholds (x, y) in the yaw-aligned base frame."""
+        import copy
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        model = copy.deepcopy(self._fpm).to("cpu").eval()
+        torch.onnx.export(
+            model, torch.zeros(1, self._num_inputs), path,
+            input_names=["x"], output_names=["footholds"], opset_version=18, dynamo=False,
+        )  # fmt: skip
+
+    def deploy_params(self) -> dict:
+        """What the deploy side needs to rebuild this term (``export_deploy_cfg``)."""
+        return {"patch_size": self._k, "resolution": self._res, "offset": self._offset, "fpm": "exported/fpm.onnx"}
+
     def _save(self, env: ManagerBasedRLEnv, iteration: int) -> None:
         d = getattr(env, "fpm_save_dir", None)
         if not d:

@@ -4,6 +4,7 @@ Same for unitree_mujoco -l 1 and the real livox_ros_driver2; nothing here knows 
 
   helpers                 livox_imu_si: /livox/imu (g) -> /livox/imu_si (m/s^2)
                           g1_state: /lowstate -> /joint_states, TF dlio_torso -> pelvis
+                          fpm_map: deskewed cloud -> /fpm/map, /fpm/pose (g1_ctrl's G1-Fpm)
   DLIO                    TF odom -> dlio_torso (+ livox_frame, livox_imu_frame),
                           /dlio/odom_node/{odom,path,pointcloud/deskewed}
   DLIO map                /dlio/map_node/map  (dlio_map:=true; off to save a DDS participant)

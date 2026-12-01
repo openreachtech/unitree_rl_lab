@@ -30,3 +30,5 @@
     odom/imu/calibration/time: 3.0
     # Keep the dense map around the robot; DLIO's default waits for 1 m of motion.
     map/waitUntilMove: false
+    # fpm_map bins the deskewed cloud at 5 cm: publish it unvoxelized
+    map/dense/filtered: false

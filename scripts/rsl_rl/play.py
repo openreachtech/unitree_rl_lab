@@ -160,6 +160,13 @@ def main():
 
     if isinstance(policy_nn, ActorCriticTcn):
         export_tcn_policy(policy_nn, export_model_dir)
+    if "foothold_patches" in env.unwrapped.observation_manager.active_terms:
+        # G1-Fpm: the foothold prediction model beside the policy, deploy.yaml with its term
+        from unitree_rl_lab.utils.export_deploy_cfg import export_deploy_cfg
+
+        fpm_term = env.unwrapped.observation_manager._group_obs_term_cfgs["foothold_patches"][0].func
+        fpm_term.export_onnx(os.path.join(export_model_dir, "fpm.onnx"))
+        export_deploy_cfg(env.unwrapped, log_dir, {"velocity_commands": "keyboard_velocity_commands"})
     else:
         export_policy_as_jit(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.pt")
         export_policy_as_onnx(policy_nn, normalizer=normalizer, path=export_model_dir, filename="policy.onnx")
