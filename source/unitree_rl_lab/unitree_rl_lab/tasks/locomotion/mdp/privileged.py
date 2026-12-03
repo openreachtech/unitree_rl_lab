@@ -53,6 +53,7 @@ class push_by_force(ManagerTermBase):
     Optionally also an **assistive upward force** on the same body (Heyrman et al. 2026):
     ``alpha * m * g`` with ``alpha = assist_max_fraction * (1 - l / assist_cutoff_level)``,
     clamped to ``[0, assist_max_fraction]``, where ``l`` is the mean terrain level over all envs.
+    Envs on ``no_push_terrain_types`` (terrain columns) get the assist but no push.
     Both go through one write, since the composer keeps only the last force set on a body.
     """
 
@@ -92,6 +93,7 @@ class push_by_force(ManagerTermBase):
         asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
         assist_max_fraction: float = 0.0,
         assist_cutoff_level: float = 1.0,
+        no_push_terrain_types: tuple[int, ...] = (),
     ):
         dt = env.step_dt
         self.next_push -= dt
@@ -107,6 +109,9 @@ class push_by_force(ManagerTermBase):
             self.remaining[start] = dur
             self.next_push[start] = dur + math_utils.sample_uniform(*push_interval_s, (k,), device=self.device)
         self.force_w[self.remaining <= 0.0] = 0.0
+        if no_push_terrain_types:
+            types = torch.tensor(no_push_terrain_types, device=self.device)
+            self.force_w[torch.isin(env.scene.terrain.terrain_types, types)] = 0.0
         force = self.force_w
         if assist_max_fraction > 0.0:
             levels = getattr(env.scene.terrain, "terrain_levels", None)

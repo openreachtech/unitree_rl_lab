@@ -17,8 +17,9 @@ One task, trained from scratch (no phases), on top of the G1-GRU env stack:
   3 steps of privileged obs + the clean 1.6 x 1.0 m map + the patches (``G1FpmPPORunnerCfg``).
 * **Terrain.** 7 columns x 20 rows: rough | ridge slope | ridge stairs | boxes | one circular
   gap (forward commands only) | stepping stones | square walls. Stock distance curriculum on every column, promoting at 3 m instead of half a tile.
-* **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, no
-  base-height term, foot clearance from the highest ground near each foot.
+* **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, foot
+  clearance from the highest ground near each foot, and no feet off the ground on a zero command.
+* **Pushes.** None on the gap and stepping-stone columns.
 * **Assist.** An upward force on the torso, 50 % of body weight, fading to 0 at mean terrain
   level 8 (of 20).
 """
@@ -29,6 +30,7 @@ import isaaclab.terrains as terrain_gen
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sensors import RayCasterCfg, patterns
@@ -202,7 +204,11 @@ class FpmRewardsCfg(GruPhase3RewardsCfg):
     track_ang_vel_z = GruPhase3RewardsCfg().track_ang_vel_z.replace(weight=1.0)
     action_rate = GruPhase3RewardsCfg().action_rate.replace(weight=-0.02)
     joint_acc = GruPhase3RewardsCfg().joint_acc.replace(weight=-1.0e-7)
-    base_height = None
+    standstill_feet_air = RewTerm(
+        func=mdp.standstill_feet_air,
+        weight=-1.0,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET), "command_name": "base_velocity"},
+    )
     feet_clearance = GruPhase3RewardsCfg().feet_clearance.replace(
         func=mdp.foot_clearance_local_max_reward,
         params={
@@ -241,9 +247,9 @@ class FpmEnvCfg(GruPhase1EnvCfg):
             func=mdp.fell_into_hole, params={"terrain_types": HOLE_COLS, "nominal_height": NOMINAL_HEIGHT}
         )
 
-        # -- commands: vx up to 1.0 (the map is ~1 m of look-ahead); level curriculum from small
+        # -- commands: vx up to 1.0 (the map is ~1 m of look-ahead), yaw up to 1.5; level curriculum from small
         cmd = self.commands.base_velocity
-        cmd.limit_ranges = cmd.limit_ranges.replace(lin_vel_x=(-0.5, 1.0))
+        cmd.limit_ranges = cmd.limit_ranges.replace(lin_vel_x=(-0.5, 1.0), ang_vel_z=(-1.5, 1.5))
         cmd.forward_only_types = (4,)  # gaps are crossed walking forward: vx only
 
         # -- curriculum: the stock rule on every column, promoting at 3 m instead of 4 (half a
@@ -264,6 +270,7 @@ class FpmEnvCfg(GruPhase1EnvCfg):
         # -- assistive upward force, through the push term (one force write per body)
         self.events.push_robot.params["assist_max_fraction"] = 0.5
         self.events.push_robot.params["assist_cutoff_level"] = 8.0
+        self.events.push_robot.params["no_push_terrain_types"] = HOLE_COLS  # a push there is a fall
 
 
 @configclass
@@ -276,6 +283,7 @@ class FpmPlayEnvCfg(FpmEnvCfg):
         gen.num_cols = len(gen.sub_terrains)
         gen.num_rows = 3
         self.terminations.fell_into_hole.params["terrain_types"] = (2, 3)
+        self.events.push_robot.params["no_push_terrain_types"] = (2, 3)
         self.commands.base_velocity.forward_only_types = (2,)  # the gap column after the drop
         self.curriculum.terrain_levels = None
         self.scene.num_envs = 45

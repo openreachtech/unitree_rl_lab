@@ -17,7 +17,7 @@ from isaaclab.sensors import ContactSensor
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
-__all__ = ["single_foot_contact", "feet_air_time_cmd"]
+__all__ = ["single_foot_contact", "feet_air_time_cmd", "standstill_feet_air"]
 
 
 def _standing(env: ManagerBasedRLEnv, command_name: str, stand_threshold: float) -> torch.Tensor:
@@ -72,3 +72,13 @@ def feet_air_time_cmd(
     last_air_time = sensor.data.last_air_time[:, sensor_cfg.body_ids]
     reward = torch.sum((last_air_time - threshold) * first_contact, dim=1)
     return reward * ~_standing(env, command_name, stand_threshold)
+
+
+def standstill_feet_air(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, command_name: str, stand_threshold: float = 0.1
+) -> torch.Tensor:
+    """Number of feet off the ground while standing; 0 otherwise. The gait terms above pay nothing
+    when standing, so without this stepping in place is free (tsubame_isaac's ``standstill_feet_air``)."""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    airborne = (sensor.data.current_contact_time[:, sensor_cfg.body_ids] <= 0.0).sum(dim=1).float()
+    return airborne * _standing(env, command_name, stand_threshold)
