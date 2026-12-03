@@ -125,6 +125,9 @@ grid_map_visualization:
 Run (three Jetson terminals, then the tunnel on the Mac):
 
 ```bash
+sudo jetson_clocks      # before running a policy: pins clocks at the power mode's max; without it the policy step
+                        # ran up to 24 ms late (2026-12-01). Still late: MAXN (sudo nvpmodel -q, then -m 0; kept
+                        # across reboots). Undo: --store once after boot, --restore when done (or reboot).
 ros2 launch livox_ros_driver2 msg_MID360_launch.py   # source ROS 2 + the workspace first
 g1lidar map:=true                                    # robot still for the first 3 s (map:=false for DLIO only)
 g1fox
@@ -146,3 +149,16 @@ Check first: `ros2 topic hz /livox/lidar` (10 Hz) and `/livox/imu` (200 Hz).
 - The map is not forgotten over time (time only adds variance). Cells are dropped when they leave the 4 m window around
   the robot; visibility cleanup only touches cells currently in view.
 - DLIO died once during a walking trial (`free(): invalid next size`, exit -6); a second 90 s run did not reproduce it.
+
+### Map height check (to do)
+
+G1-Fpm's patches read 5-8 cm lower after walking than the sole fill before it (real runs, 2026-12-01), which may be a
+map bias or just the pelvis crouching lower. To tell: on flat floor in Velocity, stand 10 s, walk 2 m forward and back
+slowly, stand 10 s, while recording
+
+```bash
+ros2 bag record -o flat_check /elevation_mapping_node/elevation_map_raw /tf /tf_static /fpm/map /fpm/pose
+```
+
+Then compare cupy's floor with the sole (ankle TF - 3.5 cm) by distance from the robot: a constant gap is a z error
+(TF / DLIO), one growing with distance a mount pitch error, a change after walking DLIO drift, and scatter cupy itself.
