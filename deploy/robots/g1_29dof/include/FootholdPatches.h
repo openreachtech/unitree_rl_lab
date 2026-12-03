@@ -176,15 +176,18 @@ REGISTER_OBSERVATION(foothold_patches)
     const auto foot = model(x);
 
     const auto map = fpm::MapReceiver::instance().get();
+    static bool had_map = false;
     if (!map.ok)
     {
         static auto last = std::chrono::steady_clock::time_point{};
         if (std::chrono::steady_clock::now() - last > std::chrono::seconds(2))
         {
-            spdlog::warn("foothold_patches: no height map on rt/fpm/map + rt/fpm/pose; reading flat ground");
+            spdlog::error("foothold_patches: no height map on rt/fpm/map + rt/fpm/pose; reading flat ground");
             last = std::chrono::steady_clock::now();
         }
     }
+    else if (!had_map) spdlog::info("foothold_patches: height map OK");
+    had_map = map.ok;
     const float c = std::cos(map.yaw), s = std::sin(map.yaw);
     const int cx0 = int(std::nearbyint(map.x0 / res)), cy0 = int(std::nearbyint(map.y0 / res));
 
