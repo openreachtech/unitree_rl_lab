@@ -18,7 +18,8 @@ One task, trained from scratch (no phases), on top of the G1-GRU env stack:
 * **Terrain.** 7 columns x 20 rows: rough | ridge slope | ridge stairs | boxes | one circular
   gap (forward commands only) | stepping stones | square walls. Stock distance curriculum on every column, promoting at 3 m instead of half a tile.
 * **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, foot
-  clearance from the highest ground near each foot, and no feet off the ground on a zero command.
+  clearance from the highest ground near each foot, no feet off the ground on a zero command, and
+  no feet hitting vertical surfaces (`feet_stumble`).
 * **Pushes.** None on the gap and stepping-stone columns.
 * **Assist.** An upward force on the torso, 50 % of body weight, fading to 0 at mean terrain
   level 8 (of 20).
@@ -208,6 +209,9 @@ class FpmRewardsCfg(GruPhase3RewardsCfg):
         func=mdp.standstill_feet_air,
         weight=-1.0,
         params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET), "command_name": "base_velocity"},
+    )
+    feet_stumble = RewTerm(
+        func=mdp.feet_stumble, weight=-1.0, params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET)}
     )
     feet_clearance = GruPhase3RewardsCfg().feet_clearance.replace(
         func=mdp.foot_clearance_local_max_reward,
