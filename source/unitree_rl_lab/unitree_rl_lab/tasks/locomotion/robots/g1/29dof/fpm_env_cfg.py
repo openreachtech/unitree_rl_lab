@@ -19,7 +19,7 @@ One task, trained from scratch (no phases), on top of the G1-GRU env stack:
   gap (forward commands only) | stepping stones | square walls. Stock distance curriculum on every column, promoting at 3 m instead of half a tile.
 * **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, foot
   clearance from the highest ground near each foot, no feet off the ground on a zero command, and
-  no feet hitting vertical surfaces (`feet_stumble`).
+  no feet pushed sideways more than down on stairs, boxes and walls (`stumbling`).
 * **Pushes.** None on the gap and stepping-stone columns.
 * **Assist.** An upward force on the torso, 50 % of body weight, fading to 0 at mean terrain
   level 8 (of 20).
@@ -108,6 +108,7 @@ FPM_TERRAIN_CFG = PHASE2_TERRAIN_CFG.replace(
     },
 )
 HOLE_COLS = (4, 5)
+STUMBLE_COLS = (2, 3, 6)  # stairs, boxes, walls
 
 
 @configclass
@@ -210,8 +211,10 @@ class FpmRewardsCfg(GruPhase3RewardsCfg):
         weight=-1.0,
         params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET), "command_name": "base_velocity"},
     )
-    feet_stumble = RewTerm(
-        func=mdp.feet_stumble, weight=-1.0, params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET)}
+    stumbling = RewTerm(
+        func=mdp.stumbling,
+        weight=-10.0,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET), "terrain_types": STUMBLE_COLS},
     )
     feet_clearance = GruPhase3RewardsCfg().feet_clearance.replace(
         func=mdp.foot_clearance_local_max_reward,
@@ -288,6 +291,7 @@ class FpmPlayEnvCfg(FpmEnvCfg):
         gen.num_rows = 3
         self.terminations.fell_into_hole.params["terrain_types"] = (2, 3)
         self.events.push_robot.params["no_push_terrain_types"] = (2, 3)
+        self.rewards.stumbling.params["terrain_types"] = (0, 1, 4)
         self.commands.base_velocity.forward_only_types = (2,)  # the gap column after the drop
         self.curriculum.terrain_levels = None
         self.scene.num_envs = 45

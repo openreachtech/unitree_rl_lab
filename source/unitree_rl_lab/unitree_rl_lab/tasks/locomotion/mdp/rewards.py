@@ -91,6 +91,23 @@ def feet_stumble(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Te
     return reward
 
 
+def stumbling(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, terrain_types: tuple[int, ...] | None = None
+) -> torch.Tensor:
+    """Number of bodies pushed sideways more than down: max |F_xy| > 1.1 max F_z + 1 N over the sensor
+    history. Only on ``terrain_types`` (terrain columns) if given. He et al., "Humanoid Mobility via
+    Attention-based Contacts", Table 3."""
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    forces = contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids]
+    forces_xy = torch.linalg.norm(forces[..., :2], dim=-1).max(dim=1)[0]
+    forces_z = forces[..., 2].max(dim=1)[0]
+    reward = (forces_xy > 1.1 * forces_z + 1.0).sum(dim=1).float()
+    if terrain_types is not None:
+        types = torch.tensor(terrain_types, device=env.device)
+        reward *= torch.isin(env.scene.terrain.terrain_types, types).float()
+    return reward
+
+
 def feet_height_body(
     env: ManagerBasedRLEnv,
     command_name: str,
