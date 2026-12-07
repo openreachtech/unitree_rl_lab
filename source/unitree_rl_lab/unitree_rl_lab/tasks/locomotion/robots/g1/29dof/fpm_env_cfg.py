@@ -15,14 +15,18 @@ One task, trained from scratch (no phases), on top of the G1-GRU env stack:
   iterations), then refit every 500.
 * **Network.** TCN actor (proprioception, 2 s) with the patches beside it; MLP critic over
   3 steps of privileged obs + the clean 1.6 x 1.0 m map + the patches (``G1FpmPPORunnerCfg``).
-* **Terrain.** 7 columns x 20 rows: rough | ridge slope | ridge stairs | boxes | one circular
-  gap (forward commands only) | stepping stones | square walls. Stock distance curriculum on every column, promoting at 3 m instead of half a tile.
+* **Terrain.** 6 columns x 20 rows: rough | ridge slope | ridge stairs | boxes | square walls |
+  ledge (up one step onto a 1 m circular plateau and down again, 5 to 60 cm; forward commands
+  only). Stock distance curriculum on
+  every column, promoting at 3 m instead of half a tile.
 * **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, foot
   clearance from the highest ground near each foot, no feet off the ground on a zero command, and
-  no feet pushed sideways more than down on stairs, boxes and walls (`stumbling`).
-* **Pushes.** None on the gap and stepping-stone columns.
+  no feet pushed sideways more than down on stairs, boxes and walls (`stumbling`, -10, brought in
+  between mean terrain levels 3 and 5).
+* **Ledge.** Climbed with arms and knees: no undesired-contact, arm-deviation or base-height
+  penalty there, no tilt termination, and no pushes.
 * **Assist.** An upward force on the torso, 50 % of body weight, fading to 0 at mean terrain
-  level 8 (of 20).
+  level 4 (of 20), the paper's. The mean leaves out the ledge, here and for `stumbling`.
 """
 
 import math
@@ -82,7 +86,7 @@ MID360_NOISE_CFG = mdp.LidarNoiseCfg(
 # Terrain: 7 columns x 20 rows, one sub-terrain per column in definition order
 # ---------------------------------------------------------------------------
 FPM_TERRAIN_CFG = PHASE2_TERRAIN_CFG.replace(
-    num_cols=7,
+    num_cols=6,
     num_rows=20,
     sub_terrains={
         "random_rough": PHASE2_TERRAIN_CFG.sub_terrains["random_rough"].replace(proportion=1.0),
@@ -93,10 +97,6 @@ FPM_TERRAIN_CFG = PHASE2_TERRAIN_CFG.replace(
         "boxes": terrain_gen.MeshRandomGridTerrainCfg(
             proportion=1.0, grid_width=0.45, grid_height_range=(0.05, 0.30), platform_width=2.0
         ),
-        "gap": mdp.MeshGapWithFloorTerrainCfg(proportion=1.0, gap_width_range=(0.1, 0.5)),
-        "stepping_stones": mdp.MeshSteppingStonesTerrainCfg(
-            proportion=1.0, stone_width_range=(0.5, 0.3), gap_width_range=(0.05, 0.2)
-        ),
         # square rings: a wall every 1.25 m whichever way the robot walks, so no special rules
         "wall": mdp.MeshThinWallTerrainCfg(
             proportion=1.0,
@@ -105,10 +105,13 @@ FPM_TERRAIN_CFG = PHASE2_TERRAIN_CFG.replace(
             wall_spacing=1.25,
             platform_width=2.0,
         ),
+        # the testbench landing: up one ledge, 1 m across, down again; how high it gets is the question
+        "ledge": mdp.MeshLedgeTerrainCfg(proportion=1.0, height_range=(0.05, 0.6)),
     },
 )
-HOLE_COLS = (4, 5)
-STUMBLE_COLS = (2, 3, 6)  # stairs, boxes, walls
+STUMBLE_COLS = (2, 3, 4)  # stairs, boxes, walls
+LEDGE_COLS = (5,)  # no pushes (one on top is a fall), and arms, knees and a bent body allowed
+LEDGE_FREE_TERMS = ("undesired_contacts", "joint_deviation_arms", "base_height")
 
 
 @configclass
@@ -250,21 +253,27 @@ class FpmEnvCfg(GruPhase1EnvCfg):
         self.terminations.terrain_out_of_bounds = DoneTerm(
             func=mdp.terrain_out_of_bounds, params={"distance_buffer": 3.0}, time_out=True
         )
-        self.terminations.fell_into_hole = DoneTerm(
-            func=mdp.fell_into_hole, params={"terrain_types": HOLE_COLS, "nominal_height": NOMINAL_HEIGHT}
-        )
+
+        # -- the ledge is climbed with hands and knees: no contact, arm, height or tilt rules there
+        #    (a fall still ends the episode through base_height)
+        ledge_free = [(self.rewards, n) for n in LEDGE_FREE_TERMS] + [(self.terminations, "bad_orientation")]
+        for group, name in ledge_free:
+            t = getattr(group, name)
+            setattr(group, name, t.replace(
+                func=mdp.off_terrain, params={"func": t.func, "params": t.params, "terrain_types": LEDGE_COLS}
+            ))  # fmt: skip
 
         # -- commands: vx up to 1.0 (the map is ~1 m of look-ahead), yaw up to 1.5; level curriculum from small
         cmd = self.commands.base_velocity
         cmd.limit_ranges = cmd.limit_ranges.replace(lin_vel_x=(-0.5, 1.0), ang_vel_z=(-1.5, 1.5))
-        cmd.forward_only_types = (4,)  # gaps are crossed walking forward: vx only
+        cmd.forward_only_types = (5,)  # the ledge is climbed walking forward: vx only
 
         # -- curriculum: the stock rule on every column, promoting at 3 m instead of 4 (half a
         #    tile); logging of the FPM and the assist
         self.curriculum.terrain_levels = CurrTerm(
             func=mdp.terrain_levels_vel_walls,
             params={
-                "fail_termination_names": ("bad_orientation", "base_height", "fell_into_hole"),
+                "fail_termination_names": ("bad_orientation", "base_height"),
                 "up_distance": 3.0,  # past the first obstacle on every terrain
             },
         )
@@ -273,27 +282,39 @@ class FpmEnvCfg(GruPhase1EnvCfg):
         self.curriculum.fpm_label_rate = CurrTerm(func=mdp.fpm_label_rate)
         self.curriculum.fpm_walk_rate = CurrTerm(func=mdp.fpm_walk_rate)
         self.curriculum.assist_fraction = CurrTerm(func=mdp.assist_fraction)
+        # stumbling: off until the policy walks, full at mean level 5 (Attention-based Contacts adds it last)
+        self.curriculum.stumbling_weight = CurrTerm(
+            func=mdp.reward_weight_by_level,
+            params={
+                "term_name": "stumbling", "weight": -10.0, "start_level": 3.0, "full_level": 5.0,
+                "exclude_types": LEDGE_COLS,
+            },  # fmt: skip
+        )
 
         # -- assistive upward force, through the push term (one force write per body)
         self.events.push_robot.params["assist_max_fraction"] = 0.5
-        self.events.push_robot.params["assist_cutoff_level"] = 8.0
-        self.events.push_robot.params["no_push_terrain_types"] = HOLE_COLS  # a push there is a fall
+        self.events.push_robot.params["assist_cutoff_level"] = 4.0  # the paper's; at 8 it was still ~10 % at the end
+        self.events.push_robot.params["assist_exclude_types"] = LEDGE_COLS  # the ledge may stall; not the others' assist
+        self.events.push_robot.params["no_push_terrain_types"] = LEDGE_COLS
 
 
 @configclass
 class FpmPlayEnvCfg(FpmEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        # 5 columns (no rough / slope) x 3 rows (bottom / mid / top); robots stay on their tile
+        # 4 columns (no rough / slope) x 3 rows (bottom / mid / top); robots stay on their tile
         gen = self.scene.terrain.terrain_generator
         gen.sub_terrains = {k: v for k, v in gen.sub_terrains.items() if k not in ("random_rough", "ridge_slope")}
         gen.num_cols = len(gen.sub_terrains)
         gen.num_rows = 3
-        self.terminations.fell_into_hole.params["terrain_types"] = (2, 3)
-        self.events.push_robot.params["no_push_terrain_types"] = (2, 3)
-        self.rewards.stumbling.params["terrain_types"] = (0, 1, 4)
-        self.commands.base_velocity.forward_only_types = (2,)  # the gap column after the drop
+        self.events.push_robot.params["no_push_terrain_types"] = (3,)
+        self.rewards.stumbling.params["terrain_types"] = (0, 1, 2)
+        for name in LEDGE_FREE_TERMS:
+            getattr(self.rewards, name).params["terrain_types"] = (3,)
+        self.terminations.bad_orientation.params["terrain_types"] = (3,)
+        self.commands.base_velocity.forward_only_types = (3,)
         self.curriculum.terrain_levels = None
+        self.curriculum.stumbling_weight = None
         self.scene.num_envs = 45
         self.scene.terrain.max_init_terrain_level = 2
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges

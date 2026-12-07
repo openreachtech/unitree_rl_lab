@@ -19,6 +19,8 @@ from isaaclab.assets import Articulation
 from isaaclab.managers import EventTermCfg, ManagerTermBase, ObservationTermCfg, SceneEntityCfg
 from isaaclab.sensors import ContactSensor
 
+from .curriculums import mean_terrain_level
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
 
@@ -52,7 +54,8 @@ class push_by_force(ManagerTermBase):
 
     Optionally also an **assistive upward force** on the same body (Heyrman et al. 2026):
     ``alpha * m * g`` with ``alpha = assist_max_fraction * (1 - l / assist_cutoff_level)``,
-    clamped to ``[0, assist_max_fraction]``, where ``l`` is the mean terrain level over all envs.
+    clamped to ``[0, assist_max_fraction]``, where ``l`` is the mean terrain level over the envs
+    not on ``assist_exclude_types`` (a column that stalls would keep the assist on everywhere).
     Envs on ``no_push_terrain_types`` (terrain columns) get the assist but no push.
     Both go through one write, since the composer keeps only the last force set on a body.
     """
@@ -94,6 +97,7 @@ class push_by_force(ManagerTermBase):
         assist_max_fraction: float = 0.0,
         assist_cutoff_level: float = 1.0,
         no_push_terrain_types: tuple[int, ...] = (),
+        assist_exclude_types: tuple[int, ...] = (),
     ):
         dt = env.step_dt
         self.next_push -= dt
@@ -114,8 +118,7 @@ class push_by_force(ManagerTermBase):
             self.force_w[torch.isin(env.scene.terrain.terrain_types, types)] = 0.0
         force = self.force_w
         if assist_max_fraction > 0.0:
-            levels = getattr(env.scene.terrain, "terrain_levels", None)
-            mean_level = float(levels.float().mean()) if levels is not None else 0.0
+            mean_level = mean_terrain_level(env, assist_exclude_types)
             alpha = min(max(assist_max_fraction * (1.0 - mean_level / assist_cutoff_level), 0.0), assist_max_fraction)
             env.assist_fraction = alpha
             self.lift[:, 2] = alpha * self.weight

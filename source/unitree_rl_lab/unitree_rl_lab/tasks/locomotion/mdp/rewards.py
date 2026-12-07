@@ -81,6 +81,18 @@ Feet rewards.
 """
 
 
+def off_terrain(env: ManagerBasedRLEnv, func, params: dict, terrain_types: tuple[int, ...]) -> torch.Tensor:
+    """``func(env, **params)``, but 0 (or False, for a termination) on the ``terrain_types`` columns.
+    ``params`` is the wrapped term's own; its ``SceneEntityCfg``s are resolved here, on the first call."""
+    for value in params.values():
+        if isinstance(value, SceneEntityCfg) and not getattr(value, "_resolved_here", False):
+            value.resolve(env.scene)
+            value._resolved_here = True
+    out = func(env, **params)
+    on = torch.isin(env.scene.terrain.terrain_types, torch.tensor(terrain_types, device=env.device))
+    return out & ~on if out.dtype == torch.bool else out * ~on
+
+
 def feet_stumble(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     # extract the used quantities (to enable type-hinting)
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]

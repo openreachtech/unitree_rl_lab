@@ -39,6 +39,7 @@ __all__ = [
     "MeshCircularWallTerrainCfg",
     "MeshThinWallTerrainCfg",
     "MeshRidgeStairsTerrainCfg",
+    "MeshLedgeTerrainCfg",
     "HfRidgeSlopeTerrainCfg",
     "MeshGapWithFloorTerrainCfg",
     "MeshSteppingStonesTerrainCfg",
@@ -264,6 +265,34 @@ def ridge_stairs_terrain(difficulty: float, cfg: MeshRidgeStairsTerrainCfg):
         outer = inner + 2 * tread
         meshes += make_border((outer, outer), (inner, inner), h + base, [cx, cy, (h - base) / 2])
     return meshes, np.array([cx, cy, 0.0])
+
+
+def ledge_terrain(difficulty: float, cfg: MeshLedgeTerrainCfg):
+    """A circular plateau ring around the round spawn platform: one step up onto it, across its
+    top, one step down to the ground (the testbench landing, 0.6 m high and 0.9 m deep, without
+    its stairs). Round like the gap, so the ledge is at the same distance in every heading."""
+    h = _lerp(cfg.height_range, difficulty)
+    cx, cy = 0.5 * cfg.size[0], 0.5 * cfg.size[1]
+    base = cfg.floor_thickness
+    r_in = 0.5 * cfg.platform_width
+    lift = trimesh.transformations.translation_matrix((cx, cy, (h - base) / 2))
+    ring = trimesh.creation.annulus(r_min=r_in, r_max=r_in + cfg.top_width, height=h + base, sections=96, transform=lift)
+    return [_box((cfg.size[0], cfg.size[1], base), (cx, cy, -base / 2)), ring], np.array([cx, cy, 0.0])
+
+
+@configclass
+class MeshLedgeTerrainCfg(SubTerrainBaseCfg):
+    """Up a single ledge, across, and down again, around the spawn platform."""
+
+    function = ledge_terrain
+
+    height_range: tuple[float, float] = (0.05, 0.6)
+    """Ledge height (m) at difficulty 0 and 1."""
+    top_width: float = 1.0
+    """Depth of the plateau's top (m)."""
+    platform_width: float = 2.5
+    """Diameter of the round spawn platform (m)."""
+    floor_thickness: float = 0.05
 
 
 @configclass

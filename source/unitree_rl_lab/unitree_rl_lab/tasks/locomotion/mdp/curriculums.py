@@ -128,3 +128,36 @@ def terrain_levels_vel_walls(
         if bool(done_in_col.any()):
             out[f"fall_{c}_{name}"] = float(fell[done_in_col].float().mean())
     return out
+
+
+def mean_terrain_level(env: ManagerBasedRLEnv, exclude_types: tuple[int, ...] = ()) -> float:
+    """Mean terrain level over the envs, without those on the ``exclude_types`` columns (0 without
+    a curriculum)."""
+    terrain = env.scene.terrain
+    levels = getattr(terrain, "terrain_levels", None)
+    if levels is None:
+        return 0.0
+    if exclude_types:
+        levels = levels[~torch.isin(terrain.terrain_types, torch.tensor(exclude_types, device=levels.device))]
+    return float(levels.float().mean())
+
+
+def reward_weight_by_level(
+    env: ManagerBasedRLEnv,
+    env_ids: Sequence[int],
+    term_name: str,
+    weight: float,
+    start_level: float,
+    full_level: float,
+    exclude_types: tuple[int, ...] = (),
+) -> torch.Tensor:
+    """Bring reward ``term_name`` in with the mean terrain level (without the ``exclude_types``
+    columns): 0 below ``start_level``, ``weight`` from ``full_level``, linear between. A penalty
+    that would teach a policy which cannot yet walk to stay away from obstacles waits until it
+    can. Returns the current weight (logged)."""
+    mean_level = mean_terrain_level(env, exclude_types)
+    ramp = min(max((mean_level - start_level) / (full_level - start_level), 0.0), 1.0)
+    term_cfg = env.reward_manager.get_term_cfg(term_name)
+    term_cfg.weight = weight * ramp
+    env.reward_manager.set_term_cfg(term_name, term_cfg)
+    return torch.tensor(weight * ramp, device=env.device)
