@@ -76,8 +76,9 @@ FSM:
     # policy_dir: config/policy/velocity
     # G1-GRU-Phase3 (stairs + walls), model_19600; exported/policy.onnx carries h_in/h_out
     # policy_dir: ../../../logs/rsl_rl/g1_gru_phase3/2026-11-24_22-27-55
-    # G1-Fpm (MID-360 height patches), model_17996: needs g1_perception (g1lidar) for rt/fpm/map
-    policy_dir: config/policy/velocity/fpm
+    # G1-Fpm (MID-360 height patches), model_22995: needs g1_perception (g1lidar) for rt/fpm/map.
+    # Not in git: copy this folder (exported/{policy,fpm}.onnx, params/deploy.yaml) to the robot.
+    policy_dir: ../../../logs/rsl_rl/g1_fpm_deploy/2026-12-03_03-28-07_model_22995
     # max command = scale x trained limit (x: -0.5..2.0, y: +-0.5, yaw: +-1.0)
     keyboard_vel_scale: 0.5  # latched key
     joystick_vel_scale: 0.8  # full stick deflection, proportional in between
