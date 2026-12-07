@@ -134,7 +134,7 @@ GT(シムだけが知る誤差ゼロの値)の使い道は 3 つに限る:
  move_group
    |  CurrentStateMonitor <-- /sim/joint_states (remapped; legs + arm)
    |  planning: Pilz LIN/CIRC/PTP, OMPL      collision: URDF + torch + "target" box
-   |  execution: moveit_ros_control_interface
+   |  execution: moveit_simple_controller_manager
    |
    |  /arm_controller/follow_joint_trajectory (FollowJointTrajectory action)
    v
@@ -217,6 +217,8 @@ apt で入る(2026-12-04 確認、未インストール):
 - デカルト速度の上限(`pilz_cartesian_limits.yaml`)で溶接速度を直接指定できる
 
 円は CIRC 1 本では 360° 描けないので 4 分割。四角は LIN 4 本で、角は一旦止める(ブレンド 0)。
+
+CIRC の補助点(`center`)は `path_constraints` の位置拘束に入れる。Pilz はその位置だけを読む。ただし Humble の move_group は計画結果の全状態を `path_constraints` で検査する(`planning_pipeline.cpp` の `check_solution_paths`)。そのため半径の小さい球を使うと全状態が不正になる。球は大きく(10 m)しておく(M0 で確認済み)。
 
 ## 4. 環境
 
@@ -411,7 +413,7 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
 
 | M | 内容 | 完了条件 |
 |---|---|---|
-| M0 | apt 導入。description(トーチ付き)+ moveit_config。**Isaac なし**で mock hardware を使い RViz から計画・実行 | RViz で PTP / LIN / CIRC が動く |
+| M0 | apt 導入。description(トーチ付き)+ moveit_config。**Isaac なし**で mock hardware を使い RViz から計画・実行 | RViz で PTP / LIN / CIRC が動く。**完了 2026-12-07**:`scripts/smoke_test.py` が PTP→LIN 5 cm→円 r 3 cm(LIN+CIRC×4)→PTP を通す。終点の TCP 誤差は 0 mm(mock) |
 | M1 | Isaac ブリッジ。平地、土台固定 F0、MoveIt で腕を PTP。倉庫 USD のロード確認 | 腕が追従する。倉庫が使えるか判明 |
 | M2 | ワーク(line / square / circle)を固定位置に置き、なぞる(F0)。ビード描画。到達性からワーク台の高さとアプローチ距離 d を決める | **TCP 誤差 ≤ 1 cm** |
 | M3 | WALK / WORK 切り替え(F1)、テレオペで歩いて溶接。MID-360 + RKO-LIO + slam_toolbox で地図を作って保存 | 歩く → 固定 → 溶接 → 歩く が通る |

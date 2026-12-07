@@ -1,0 +1,51 @@
+<?xml version="1.0"?>
+<!--
+  Aliengo + Z1 + straight welding torch + MID-360 mount (doc/design/arm_moveit.md).
+
+  The body is generated from Isaac Lab's merged URDF:
+    python scripts/tools/build_aliengo_z1_ros_description.py
+  This file only adds the ros2_control description of the arm.
+
+  hardware:=mock   mock_components/GenericSystem (no simulator; M0)
+  hardware:=isaac  topic_based_ros2_control/TopicBasedSystem, talking to scripts/ros2/play_ros2_arm.py
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="aliengo_z1_weld">
+  <xacro:arg name="hardware" default="mock"/>
+  <xacro:arg name="joint_commands_topic" default="/isaac_joint_commands"/>
+  <xacro:arg name="joint_states_topic" default="/sim/joint_states"/>
+
+  <xacro:include filename="$(find aliengo_z1_description)/urdf/generated/aliengo_z1_weld_body.urdf"/>
+
+  <!-- Folded pose, same as UNITREE_ALIENGO_Z1_CFG's init_state (unitree.py). -->
+  <xacro:property name="initial" value="${dict(joint1=0.0, joint2=0.2, joint3=-0.2, joint4=0.0, joint5=0.0, joint6=0.0)}"/>
+
+  <ros2_control name="z1_arm" type="system">
+    <hardware>
+      <xacro:if value="${'$(arg hardware)' == 'mock'}">
+        <plugin>mock_components/GenericSystem</plugin>
+        <param name="calculate_dynamics">true</param>
+      </xacro:if>
+      <xacro:if value="${'$(arg hardware)' == 'isaac'}">
+        <plugin>topic_based_ros2_control/TopicBasedSystem</plugin>
+        <param name="joint_commands_topic">$(arg joint_commands_topic)</param>
+        <param name="joint_states_topic">$(arg joint_states_topic)</param>
+        <param name="sum_wrapped_joint_states">false</param>
+      </xacro:if>
+    </hardware>
+    <xacro:macro name="arm_joint" params="name">
+      <joint name="${name}">
+        <command_interface name="position"/>
+        <state_interface name="position">
+          <param name="initial_value">${initial[name]}</param>
+        </state_interface>
+        <state_interface name="velocity"/>
+      </joint>
+    </xacro:macro>
+    <xacro:arm_joint name="joint1"/>
+    <xacro:arm_joint name="joint2"/>
+    <xacro:arm_joint name="joint3"/>
+    <xacro:arm_joint name="joint4"/>
+    <xacro:arm_joint name="joint5"/>
+    <xacro:arm_joint name="joint6"/>
+  </ros2_control>
+</robot>

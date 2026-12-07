@@ -74,3 +74,4 @@ datasets
 # Mimic
 *.npz
 .local
+ros2/aliengo_z1_description/urdf/generated/
