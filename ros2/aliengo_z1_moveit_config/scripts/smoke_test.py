@@ -12,7 +12,8 @@ Steps, each through the Pilz MoveGroupSequence action (/sequence_move_group, pla
   2. LIN: TCP 5 cm forward, orientation kept
   3. LIN + CIRC sequence: a full 6 cm diameter circle in the TCP's x-y plane as 4 quarter arcs
      (the seam shape `circle` of §5.2), blended into one trajectory
-After each step the TCP pose from /compute_fk on the final joint state is compared to the goal.
+After each step the TCP pose from /compute_fk on the final joint state is compared to the goal and,
+when Isaac runs (hardware:=isaac), so is the ground-truth TCP on /sim/tcp_pose.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import math
 import sys
 
 import rclpy
-from geometry_msgs.msg import Point, Pose
+from geometry_msgs.msg import Point, Pose, PoseStamped
 from moveit_msgs.action import MoveGroupSequence
 from moveit_msgs.msg import (
     BoundingVolume,
@@ -65,6 +66,8 @@ class Smoke(Node):
         self.js: JointState | None = None
         self.create_subscription(JointState, "/joint_states", self._js, 10)
         self.create_subscription(JointState, "/sim/joint_states", self._js, 10)
+        self.gt_tcp: Pose | None = None
+        self.create_subscription(PoseStamped, "/sim/tcp_pose", lambda m: setattr(self, "gt_tcp", m.pose), 10)
 
     def _js(self, msg: JointState) -> None:
         self.js = msg
@@ -167,6 +170,9 @@ class Smoke(Node):
             g = goal.position
             err = math.dist((p.x, p.y, p.z), (g.x, g.y, g.z))
             msg += f", final TCP error {err * 1000:.2f} mm"
+            if self.gt_tcp is not None:
+                q = self.gt_tcp.position
+                msg += f" (Isaac GT {math.dist((q.x, q.y, q.z), (g.x, g.y, g.z)) * 1000:.2f} mm)"
         if ok:
             self.get_logger().info(msg)
         else:

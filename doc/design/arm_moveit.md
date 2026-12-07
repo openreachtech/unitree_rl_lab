@@ -414,13 +414,27 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
 | M | 内容 | 完了条件 |
 |---|---|---|
 | M0 | apt 導入。description(トーチ付き)+ moveit_config。**Isaac なし**で mock hardware を使い RViz から計画・実行 | RViz で PTP / LIN / CIRC が動く。**完了 2026-12-07**:`scripts/smoke_test.py` が PTP→LIN 5 cm→円 r 3 cm(LIN+CIRC×4)→PTP を通す。終点の TCP 誤差は 0 mm(mock) |
-| M1 | Isaac ブリッジ。平地、土台固定 F0、MoveIt で腕を PTP。倉庫 USD のロード確認 | 腕が追従する。倉庫が使えるか判明 |
+| M1 | Isaac ブリッジ。平地、土台固定 F0、MoveIt で腕を PTP。倉庫 USD のロード確認 | 腕が追従する。倉庫が使えるか判明。**完了 2026-12-07**:`scripts/ros2/play_ros2_arm.py` + `arm.launch.py hardware:=isaac` で `smoke_test.py` が全部通る。終点の TCP 誤差は FK・Isaac GT とも 0.01 mm 以下(静止時)。倉庫は §14 |
 | M2 | ワーク(line / square / circle)を固定位置に置き、なぞる(F0)。ビード描画。到達性からワーク台の高さとアプローチ距離 d を決める | **TCP 誤差 ≤ 1 cm** |
 | M3 | WALK / WORK 切り替え(F1)、テレオペで歩いて溶接。MID-360 + RKO-LIO + slam_toolbox で地図を作って保存 | 歩く → 固定 → 溶接 → 歩く が通る |
 | M4 | Nav2 + `weld_demo` 状態機械。ランダム配置 → ナビ → 溶接 → 次へ | デモ完成 |
 | 後 | 前進角付きトーチ姿勢、ワーク位置を知覚で推定(手先カメラ)、現実的な土台固定 F2 | — |
 
 既存チェックポイントの再生だけで全部進められる。訓練が必要になった時点で止めて相談する。
+
+### 12.1 M1 で分かったこと(シムの腕)
+
+- **関節摩擦**: Unitree の URDF は Z1 の関節に `<dynamics friction="1〜2">` を持つ。PhysX はこれを
+  「関節が伝える力 × 係数」の摩擦にするので、重力を受ける肩(joint2)では数十 Nm になり、10 Nm の
+  フィードフォワードでも動かない。目標へは 0.05 rad/s ほどで這うように近づく。アクチュエータ cfg の
+  `friction=0` での上書きは効かなかった(API の読み値は 0 になるが挙動は同じ)。溶接用 URDF を作る段階で
+  腕の dynamics を 0 にした(`build_aliengo_z1_ros_description.py`)。重力なしでは起きないので気づきにくい。
+  **全身ポリシーの学習(`UNITREE_ALIENGO_Z1_CFG`)も同じ URDF なので、腕に大きな摩擦が入ったまま学習していたはず。**
+- **重力補償**: 腕の PD(kp 100)だけだと joint2 が 0.05 rad ほど垂れる(TCP で数 cm)。PhysX の
+  `get_gravity_compensation_forces()` を関節トルクのフィードフォワードで足すと静止誤差 0.0003 rad 以下。
+- **描画ステップ**: `sim.step(render=True)` は描画間隔ぶん物理も進めてしまう。Isaac Lab の env と同じく
+  `sim.step(render=False)` + `sim.render()` にする。
+- Kit 起動後は `print()` が端末に出ない。`sys.__stdout__` に書く。
 
 ## 13. 決定事項(2026-12-07)
 
@@ -435,8 +449,10 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
 
 ## 14. 未決事項(実装中の検証で決まる)
 
-1. 倉庫 USD がそのまま使えるか(コライダ、床の高さ、ロード時間)→ M1 で確認
-2. TopicBasedSystem が余分な関節名を無視するか → M0/M1 で確認
+1. ~~倉庫 USD がそのまま使えるか~~ → **使える**(M1、2026-12-07): `full_warehouse.usd` は 3473 メッシュ全部に CollisionAPI 付き、
+   床 z ≈ 0、範囲 x -28〜8 m / y -41〜33 m。初回ロード 151 s(クラウド取得込み)。スポーン地点の選定は M3
+2. ~~TopicBasedSystem が余分な関節名を無視するか~~ → **無視する**(`topic_based_system.cpp` の read() が URDF の関節名で照合)。
+   `/sim/joint_states` 1 本で足りる
 3. ワーク台の高さ、アプローチ距離 → M2 で到達性から決める
 4. トーチ先端とターゲットの衝突判定の外し方(ACM)→ M2
 5. F1(実行中の土台固定)で 1 cm に収まるか → M3

@@ -1,8 +1,13 @@
 """Make the ROS 2 (RViz / MoveIt) flavor of the Aliengo + Z1 URDF for the welding demo.
 
 Input is the merged URDF made by ``build_quadruped_z1_urdf.py`` (the one Isaac Lab spawns).
-Output is ``ros2/aliengo_z1_description/urdf/generated/aliengo_z1_weld_body.urdf``, which the
-hand-written ``aliengo_z1_weld.urdf.xacro`` of that package includes. Changes:
+Outputs, both in ``ros2/aliengo_z1_description/urdf/generated/``:
+
+* ``aliengo_z1_weld_body.urdf``: included by the hand-written ``aliengo_z1_weld.urdf.xacro`` (ROS side).
+* ``aliengo_z1_weld_body_isaac.urdf``: the same robot for Isaac Sim (``scripts/ros2/play_ros2_arm.py``),
+  with plain absolute mesh paths, since the URDF importer wants file paths and RViz wants URIs.
+
+Changes:
 
 * The Unitree gripper (``gripperStator`` / ``gripperMover`` / ``jointGripper``) is removed and a
   straight welding torch is bolted to the ``link06`` flange instead (doc/design/arm_moveit.md
@@ -10,8 +15,13 @@ hand-written ``aliengo_z1_weld.urdf.xacro`` of that package includes. Changes:
   stick-out. ``tcp`` z points along the torch, out of the nozzle.
 * A ``lidar`` link for the MID-360, mounted like Go2's L1: at the trunk nose, pitched 2.8782 rad
   (``GO2_L1_ROT``). Position is provisional (§7).
-* Mesh filenames become absolute ``file://`` URIs into the model directory, so the ~40 MB of
-  meshes stay out of git. ``dont_collapse`` (an Isaac Sim extension attribute) is dropped.
+* The arm joints' ``<dynamics damping/friction>`` (1-2 in the Unitree URDF) are zeroed. PhysX turns
+  that friction into a coefficient on the force the joint transmits, which for the gravity-loaded
+  shoulder is tens of Nm: joint2 did not move under a 10 Nm feed-forward and crept to its targets
+  at ~0.05 rad/s, and overriding ``friction`` through the actuator cfg did not take (M1,
+  2026-12-07). A real Z1's servo compensates friction; leaving it out is the closer model here.
+* Mesh filenames become absolute paths (``file://`` URIs for ROS) into the model directory, so the
+  ~40 MB of meshes stay out of git. ``dont_collapse`` (an Isaac Sim extension attribute) is dropped.
 
     python scripts/tools/build_aliengo_z1_ros_description.py
 """
@@ -28,6 +38,7 @@ DEFAULT_OUT = os.path.join(
     REPO_ROOT, "ros2", "aliengo_z1_description", "urdf", "generated", "aliengo_z1_weld_body.urdf"
 )
 
+ARM_JOINTS = {f"joint{i}" for i in range(1, 7)}
 GRIPPER_LINKS = {"gripperStator", "gripperMover"}
 GRIPPER_JOINTS = {"gripperStator", "jointGripper"}
 
@@ -111,18 +122,25 @@ def main() -> None:
 
     for joint in robot.iter("joint"):
         joint.attrib.pop("dont_collapse", None)
-    for mesh in robot.iter("mesh"):
-        fn = mesh.get("filename")
-        if fn and "://" not in fn:
-            mesh.set("filename", "file://" + os.path.normpath(os.path.join(src_dir, fn)))
+        if joint.get("name") in ARM_JOINTS:
+            for dyn in joint.iter("dynamics"):
+                dyn.set("damping", "0")
+                dyn.set("friction", "0")
+    meshes = [m for m in robot.iter("mesh") if m.get("filename") and "://" not in m.get("filename")]
+    for mesh in meshes:
+        mesh.set("filename", os.path.normpath(os.path.join(src_dir, mesh.get("filename"))))
 
     add_torch(robot)
     add_lidar(robot)
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     ET.indent(tree, space="  ")
+    isaac_out = args.out.replace(".urdf", "_isaac.urdf")
+    tree.write(isaac_out, encoding="unicode", xml_declaration=False)
+    for mesh in meshes:
+        mesh.set("filename", "file://" + mesh.get("filename"))
     tree.write(args.out, encoding="unicode", xml_declaration=False)
-    print(f"[INFO] wrote {args.out}")
+    print(f"[INFO] wrote {args.out}\n[INFO] wrote {isaac_out}")
 
 
 if __name__ == "__main__":
