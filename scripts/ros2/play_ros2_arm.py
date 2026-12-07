@@ -10,8 +10,14 @@ Publishes (Isaac's bundled rclpy, py3.11 -- standard messages only):
   /clock               rosgraph_msgs/Clock          sim time; the ROS side runs use_sim_time
   /sim/joint_states    sensor_msgs/JointState       legs 12 + arm 6, position + velocity
   /sim/tcp_pose        geometry_msgs/PoseStamped    torch TCP in `base` (GT; evaluation only)
+  /sim/target_pose     geometry_msgs/PoseStamped    workpiece frame W in `base` (GT; stands in for
+                                                    the close-range perception, §5.2) -- with --target
 Subscribes:
   /isaac_joint_commands  sensor_msgs/JointState     arm position targets (TopicBasedSystem)
+  /sim/torch             std_msgs/Bool              torch on: the TCP path is drawn as the bead
+
+--target spawns a table and a workpiece (ros2/weld_demo/weld_demo/workpieces.py, the same
+definition the ROS side plans with) --target_dist in front of the robot.
 
 The robot is the welding flavor of the URDF (gripper -> torch, arm joint friction zeroed), made by
 scripts/tools/build_aliengo_z1_ros_description.py. The arm holds its targets with the PD of
@@ -52,6 +58,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 WELD_URDF = os.path.join(
     REPO_ROOT, "ros2", "aliengo_z1_description", "urdf", "generated", "aliengo_z1_weld_body_isaac.urdf"
 )
+sys.path.insert(0, os.path.join(REPO_ROOT, "ros2", "weld_demo"))
+from weld_demo import workpieces as wpc  # noqa: E402  (pure Python, shared with the ROS side)
 
 parser = argparse.ArgumentParser(description="Aliengo+Z1 welding arm, bridged to ROS 2 (base fixed).")
 parser.add_argument("--env", choices=["flat", "warehouse"], default="flat")
@@ -61,6 +69,12 @@ parser.add_argument(
     help="Relative to ISAAC_NUCLEUS_DIR, or an absolute path/URL.",
 )
 parser.add_argument("--spawn", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "YAW"))
+parser.add_argument("--target", choices=["none"] + list(wpc.MAKERS), default="none", help="Workpiece to spawn.")
+parser.add_argument("--table_height", type=float, default=0.40, help="Table top above the ground (m).")
+parser.add_argument(
+    "--target_dist", type=float, default=0.50, help="Workpiece origin W ahead of `base` along its heading (m)."
+)
+parser.add_argument("--target_yaw", type=float, default=0.0, help="Workpiece yaw relative to the robot (rad).")
 parser.add_argument("--no_gravity_comp", action="store_true", help="Arm PD only (to see the sag).")
 parser.add_argument("--state_hz", type=float, default=200.0, help="/sim/joint_states rate (<= physics rate).")
 parser.add_argument("--no_realtime", action="store_true", help="Do not pace the loop to wall time.")
@@ -87,6 +101,7 @@ from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
@@ -135,9 +150,43 @@ class WeldSceneCfg(InteractiveSceneCfg):
     robot: ArticulationCfg = None
 
 
+def target_world_pose() -> "wpc.Pose":
+    """W in the world: --target_dist ahead of the spawn pose, on the table top."""
+    x, y, yaw = args_cli.spawn
+    d = args_cli.target_dist
+    return wpc.Pose(
+        (x + d * math.cos(yaw), y + d * math.sin(yaw), args_cli.table_height),
+        wpc.quat_from_yaw(yaw + args_cli.target_yaw),
+    )
+
+
+def add_target(cfg: "WeldSceneCfg") -> None:
+    """Table + workpiece parts as static colliders (no rigid body), placed once at startup."""
+    W = target_world_pose()
+    wp = wpc.make(args_cli.target)
+    colors = {"table": (0.35, 0.35, 0.38)}
+    for shape in [wpc.table_box(args_cli.table_height)] + wp.parts:
+        pose = W.compose(shape.pose)
+        common = dict(
+            collision_props=sim_utils.CollisionPropertiesCfg(),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=colors.get(shape.name, (0.7, 0.7, 0.72)),
+                                                        metallic=0.6),
+        )
+        if isinstance(shape, wpc.Box):
+            spawn = sim_utils.CuboidCfg(size=shape.size, **common)
+        else:
+            spawn = sim_utils.CylinderCfg(radius=shape.radius, height=shape.height, axis="Z", **common)
+        setattr(cfg, f"target_{shape.name}", AssetBaseCfg(
+            prim_path=f"/World/target/{shape.name}", spawn=spawn,
+            init_state=AssetBaseCfg.InitialStateCfg(pos=pose.p, rot=pose.q),
+        ))
+
+
 def scene_cfg() -> WeldSceneCfg:
     cfg = WeldSceneCfg(num_envs=1, env_spacing=0.0)
     cfg.robot = robot_cfg()
+    if args_cli.target != "none":
+        add_target(cfg)
     if args_cli.env == "flat":
         cfg.ground = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg())
     else:
@@ -158,6 +207,9 @@ class ArmBridge(Node):
         self.pub_clock = self.create_publisher(Clock, "/clock", 10)
         self.pub_js = self.create_publisher(JointState, "/sim/joint_states", 10)
         self.pub_tcp = self.create_publisher(PoseStamped, "/sim/tcp_pose", 10)
+        self.pub_target = self.create_publisher(PoseStamped, "/sim/target_pose", 10)
+        self.torch_on = False
+        self.create_subscription(Bool, "/sim/torch", lambda m: setattr(self, "torch_on", m.data), 10)
         self.js = JointState(name=list(joint_names))
         self.tcp = PoseStamped()
         self.tcp.header.frame_id = "base"
@@ -172,6 +224,15 @@ class ArmBridge(Node):
         if self.n_cmd == 0:
             log(f"[INFO] first /isaac_joint_commands: {dict(zip(msg.name, msg.position))}")
         self.n_cmd += 1
+
+    def publish_target(self, t: float, pos, quat_wxyz) -> None:
+        msg = PoseStamped()
+        msg.header.stamp = _stamp(t)
+        msg.header.frame_id = "base"
+        p, o = msg.pose.position, msg.pose.orientation
+        p.x, p.y, p.z = pos.tolist()
+        o.w, o.x, o.y, o.z = quat_wxyz.tolist()
+        self.pub_target.publish(msg)
 
     def publish(self, t: float, q, dq, tcp_pos, tcp_quat_wxyz) -> None:
         stamp = _stamp(t)
@@ -220,6 +281,21 @@ def main():
     tcp_off = torch.tensor([TCP_OFFSET], device=device)
     tcp_rot = quat_from_euler_xyz(*(torch.tensor([a], device=device) for a in TCP_RPY))
 
+    W = target_world_pose()
+    target_pos_w = torch.tensor([W.p], device=device)
+    target_quat_w = torch.tensor([W.q], device=device)
+    try:
+        from isaacsim.core.utils.extensions import enable_extension as _enable
+
+        _enable("isaacsim.util.debug_draw")
+        from isaacsim.util.debug_draw import _debug_draw
+
+        draw = _debug_draw.acquire_debug_draw_interface()
+    except Exception as e:  # cosmetic only
+        log(f"[WARN] no debug draw, no bead in Isaac: {e}")
+        draw = None
+    last_tcp_w = None
+
     rclpy.init()
     bridge = ArmBridge(names)
     log(f"[INFO] ROS 2 bridge up (domain {os.environ.get('ROS_DOMAIN_ID', '0')}): "
@@ -257,6 +333,16 @@ def main():
                 d.body_pos_w[:, base_id], d.body_quat_w[:, base_id], tcp_pos_w, tcp_quat_w
             )
             bridge.publish(sim_t, d.joint_pos[0].cpu(), d.joint_vel[0].cpu(), tcp_pos_b[0].cpu(), tcp_quat_b[0].cpu())
+            if args_cli.target != "none":
+                w_pos_b, w_quat_b = subtract_frame_transforms(
+                    d.body_pos_w[:, base_id], d.body_quat_w[:, base_id], target_pos_w, target_quat_w
+                )
+                bridge.publish_target(sim_t, w_pos_b[0].cpu(), w_quat_b[0].cpu())
+            # Bead: the GT TCP path while the torch is on.
+            p = tuple(tcp_pos_w[0].tolist())
+            if draw is not None and bridge.torch_on and last_tcp_w is not None:
+                draw.draw_lines([last_tcp_w], [p], [(1.0, 0.45, 0.05, 1.0)], [6.0])
+            last_tcp_w = p if bridge.torch_on else None
 
         if not args_cli.no_realtime:
             sleep = PHYSICS_DT - (time.time() - loop_start)

@@ -26,6 +26,19 @@ Visualization Manager:
       Scene Robot:
         Robot Alpha: 0.5
       Value: true
+    # weld_demo: the ideal seam (blue) and the GT TCP trace while the torch is on (orange bead).
+    - Class: rviz_default_plugins/Marker
+      Name: Seam
+      Topic:
+        Value: /weld/seam
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Marker
+      Name: Bead
+      Topic:
+        Value: /weld/bead
+        Durability Policy: Transient Local
+      Value: true
   Global Options:
     Fixed Frame: base
   Tools:

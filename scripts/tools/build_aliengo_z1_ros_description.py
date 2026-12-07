@@ -11,7 +11,7 @@ Changes:
 
 * The Unitree gripper (``gripperStator`` / ``gripperMover`` / ``jointGripper``) is removed and a
   straight welding torch is bolted to the ``link06`` flange instead (doc/design/arm_moveit.md
-  §5.4): ``torch`` (cylinder r 15 mm, 0.20 m, 0.5 kg) and ``tcp`` at its tip + 15 mm wire
+  §5.4): ``torch`` (0.20 m, 0.5 kg: r 15 mm body + r 8 mm nozzle) and ``tcp`` at its tip + 15 mm wire
   stick-out. ``tcp`` z points along the torch, out of the nozzle.
 * A ``lidar`` link for the MID-360, mounted like Go2's L1: at the trunk nose, pitched 2.8782 rad
   (``GO2_L1_ROT``). Position is provisional (§7).
@@ -46,6 +46,11 @@ GRIPPER_JOINTS = {"gripperStator", "jointGripper"}
 FLANGE_X = 0.051
 TORCH_LENGTH = 0.20
 TORCH_RADIUS = 0.015
+# The last 4 cm is a thinner nozzle (real nozzles taper). A fillet TCP sits 15 mm out from the
+# inside corner on the 45 deg bisector, so the nozzle tip axis is only 10.6 mm from both faces: a
+# 15 mm cylinder all the way would intersect the workpiece, an 8 mm nozzle clears it (§5.4).
+NOZZLE_LENGTH = 0.04
+NOZZLE_RADIUS = 0.008
 TORCH_MASS = 0.5
 STICK_OUT = 0.015
 
@@ -70,18 +75,20 @@ def _fixed_joint(robot: ET.Element, name: str, parent: str, child: str, xyz, rpy
     _sub(j, "child", link=child)
 
 
-def _cylinder_x(parent: ET.Element, tag: str, length: float, radius: float) -> None:
-    """A cylinder along +x starting at the link origin (URDF cylinders are along z, centered)."""
+def _cylinder_x(parent: ET.Element, tag: str, length: float, radius: float, x0: float = 0.0) -> None:
+    """A cylinder along +x from x0 (URDF cylinders are along z, centered)."""
     e = _sub(parent, tag)
-    _sub(e, "origin", xyz=_fmt(length / 2, 0, 0), rpy=_fmt(0, 1.5707963, 0))
+    _sub(e, "origin", xyz=_fmt(x0 + length / 2, 0, 0), rpy=_fmt(0, 1.5707963, 0))
     g = _sub(e, "geometry")
     _sub(g, "cylinder", length=_fmt(length), radius=_fmt(radius))
 
 
 def add_torch(robot: ET.Element) -> None:
     link = _sub(robot, "link", name="torch")
-    _cylinder_x(link, "visual", TORCH_LENGTH, TORCH_RADIUS)
-    _cylinder_x(link, "collision", TORCH_LENGTH, TORCH_RADIUS)
+    body = TORCH_LENGTH - NOZZLE_LENGTH
+    for tag in ("visual", "collision"):
+        _cylinder_x(link, tag, body, TORCH_RADIUS)
+        _cylinder_x(link, tag, NOZZLE_LENGTH, NOZZLE_RADIUS, x0=body)
     inertial = _sub(link, "inertial")
     _sub(inertial, "origin", xyz=_fmt(TORCH_LENGTH / 2, 0, 0), rpy="0 0 0")
     _sub(inertial, "mass", value=_fmt(TORCH_MASS))
