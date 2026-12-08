@@ -48,6 +48,7 @@ class WeldOnce(Node):
         self.declare_parameter("weld_scaling", 0.1)
         self.mc = MoveItClient(self)
         self.target: wpc.Pose | None = None
+        self.w_plan: wpc.Pose | None = None  # W in `base` when the seam was planned
         self.tcp_trace: list[tuple[float, wpc.Vec]] = []
         self.recording = False
         self.create_subscription(PoseStamped, "/sim/target_pose", self._on_target, 10)
@@ -61,10 +62,14 @@ class WeldOnce(Node):
         self.target = from_msg(msg.pose)
 
     def _on_tcp(self, msg: PoseStamped) -> None:
-        if self.recording:
+        """While the torch is on: the TCP relative to the workpiece, mapped back into `base` as it
+        was at planning time (W_plan * W_now^-1 * tcp). If the clamped trunk moves (F1), the error
+        shows up here; in `base` alone it would not."""
+        if self.recording and self.target is not None and self.w_plan is not None:
             p = msg.pose.position
             t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-            self.tcp_trace.append((t, (p.x, p.y, p.z)))
+            rel = self.w_plan.compose(self.target.inverse())
+            self.tcp_trace.append((t, rel.compose(wpc.Pose((p.x, p.y, p.z))).p))
 
     def torch(self, on: bool) -> None:
         self.recording = on
@@ -117,7 +122,7 @@ class WeldOnce(Node):
         h = self.get_parameter("table_height").value
         scaling = self.get_parameter("weld_scaling").value
         self.wait_inputs()
-        W = self.target
+        W = self.w_plan = self.target
         wp = wpc.make(kind)
         log(f"{kind}: W in base at ({W.p[0]:.3f}, {W.p[1]:.3f}, {W.p[2]:.3f}), {len(wp.segments)} segments")
 

@@ -21,7 +21,8 @@ Changes:
   at ~0.05 rad/s, and overriding ``friction`` through the actuator cfg did not take (M1,
   2026-12-07). A real Z1's servo compensates friction; leaving it out is the closer model here.
 * Mesh filenames become absolute paths (``file://`` URIs for ROS) into the model directory, so the
-  ~40 MB of meshes stay out of git. ``dont_collapse`` (an Isaac Sim extension attribute) is dropped.
+  ~40 MB of meshes stay out of git. ``dont_collapse`` (an Isaac Sim extension attribute, ignored by
+  ROS) is kept: without it Isaac merges the feet into the calves, as training never saw (M3).
 
     python scripts/tools/build_aliengo_z1_ros_description.py
 """
@@ -128,7 +129,6 @@ def main() -> None:
             robot.remove(child)
 
     for joint in robot.iter("joint"):
-        joint.attrib.pop("dont_collapse", None)
         if joint.get("name") in ARM_JOINTS:
             for dyn in joint.iter("dynamics"):
                 dyn.set("damping", "0")

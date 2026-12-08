@@ -118,6 +118,11 @@ class Pose:
     def axis(self, i: int) -> Vec:
         return quat_rotate(self.q, ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))[i])
 
+    def inverse(self) -> "Pose":
+        w, x, y, z = self.q
+        qi = (w, -x, -y, -z)
+        return Pose(scale(quat_rotate(qi, self.p), -1.0), qi)
+
 
 # --- shapes ---------------------------------------------------------------------------------------
 @dataclass
@@ -203,7 +208,7 @@ def make_line(length: float = 0.24) -> Workpiece:
     return wp
 
 
-def make_square(side: float = 0.16) -> Workpiece:
+def make_square(side: float = 0.12) -> Workpiece:
     """A thin square plate on the table; lap fillet all around it, counter-clockwise seen from
     above, starting at the robot-side left corner. At each corner the torch turns in place (LIN
     with rotation only) to the next side's orientation."""

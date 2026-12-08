@@ -1,8 +1,12 @@
-"""Isaac side of the Aliengo+Z1 welding demo: the arm under MoveIt 2, base fixed (M1).
+"""Isaac side of the Aliengo+Z1 welding demo: walking legs, the arm under MoveIt 2.
 
-doc/design/arm_moveit.md §3, §6 (F0), §8. No policy yet: the trunk is fixed to the world
-(fix_root_link, mode F0), the legs PD-hold the standing pose and the Z1 follows the joint
-targets ros2_control sends. Pair with
+doc/design/arm_moveit.md §3, §6, §8. Two modes, switched by /sim/mode (§6):
+  walk  the legs run the Aliengoz1-Locomotion-Phase2 policy (legs only, blind MLP) on /cmd_vel
+  work  the policy stops, the legs PD-hold its last targets and the trunk is clamped where it
+        settled by a stiff PID wrench toward that pose (F1; trunk within ~0.3 mm / 0.2 mrad while
+        welding)
+The Z1 follows the joint targets ros2_control sends in both modes. --f0 instead spawns the trunk
+fixed to the world (fix_root_link, M1/M2) and has no policy. Pair with
 
     ros2 launch aliengo_z1_moveit_config arm.launch.py hardware:=isaac     # system ROS shell
 
@@ -12,9 +16,16 @@ Publishes (Isaac's bundled rclpy, py3.11 -- standard messages only):
   /sim/tcp_pose        geometry_msgs/PoseStamped    torch TCP in `base` (GT; evaluation only)
   /sim/target_pose     geometry_msgs/PoseStamped    workpiece frame W in `base` (GT; stands in for
                                                     the close-range perception, §5.2) -- with --target
+  /sim/imu             sensor_msgs/Imu              trunk orientation, angular velocity, acceleration
+  /sim/gt_odom         nav_msgs/Odometry            trunk pose/twist in the world (GT; evaluation only)
+  /sim/mode_state      std_msgs/String              walk / settling / work / fallen (transient local)
 Subscribes:
   /isaac_joint_commands  sensor_msgs/JointState     arm position targets (TopicBasedSystem)
   /sim/torch             std_msgs/Bool              torch on: the TCP path is drawn as the bead
+  /cmd_vel               geometry_msgs/Twist        walk velocity, clamped to the training range, 0 after
+                                                    --cmd_timeout s without a message
+  /sim/mode              std_msgs/String            walk / work. work waits for the trunk to settle
+                                                    (cmd 0) before pinning; walk needs the arm folded
 
 --target spawns a table and a workpiece (ros2/weld_demo/weld_demo/workpieces.py, the same
 definition the ROS side plans with) --target_dist in front of the robot.
@@ -78,6 +89,14 @@ parser.add_argument("--target_yaw", type=float, default=0.0, help="Workpiece yaw
 parser.add_argument("--no_gravity_comp", action="store_true", help="Arm PD only (to see the sag).")
 parser.add_argument("--state_hz", type=float, default=200.0, help="/sim/joint_states rate (<= physics rate).")
 parser.add_argument("--no_realtime", action="store_true", help="Do not pace the loop to wall time.")
+parser.add_argument("--f0", action="store_true", help="Trunk fixed to the world from spawn, no policy (M1/M2).")
+parser.add_argument("--mode", choices=["walk", "work"], default="walk", help="Mode at start (not with --f0).")
+parser.add_argument(
+    "--policy",
+    default="logs/rsl_rl/aliengoz1_locomotion_phase2/2026-11-08_01-30-45/exported/policy.pt",
+    help="TorchScript leg policy (Aliengoz1-Locomotion-Phase2 export), relative to the repo root or absolute.",
+)
+parser.add_argument("--cmd_timeout", type=float, default=0.5, help="/cmd_vel older than this (s) -> zero.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -97,18 +116,28 @@ enable_extension("isaacsim.ros2.bridge")  # bundled py3.11 Humble; before `impor
 
 import rclpy
 from builtin_interfaces.msg import Time as TimeMsg
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from sensor_msgs.msg import Imu, JointState
+from std_msgs.msg import Bool, String
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
-from isaaclab.utils.math import combine_frame_transforms, quat_from_euler_xyz, subtract_frame_transforms
+from isaaclab.utils.math import (
+    axis_angle_from_quat,
+    combine_frame_transforms,
+    quat_apply_inverse,
+    quat_conjugate,
+    quat_mul,
+    quat_from_euler_xyz,
+    subtract_frame_transforms,
+)
 
 from unitree_rl_lab.assets.robots.unitree import UNITREE_ALIENGO_Z1_CFG
 
@@ -118,8 +147,22 @@ ARM_JOINTS = [f"joint{i}" for i in range(1, 7)]
 # torch/tcp links into link06, so the TCP is recomputed here.
 TCP_OFFSET = (0.051 + 0.20 + 0.015, 0.0, 0.0)
 TCP_RPY = (0.0, math.pi / 2, 0.0)
+FOLDED = [0.0, 0.2, -0.2, 0.0, 0.0, 0.0]  # same as weld_demo.moveit_client.FOLDED
 PHYSICS_DT = 0.005
+DECIMATION = 4  # policy at 50 Hz, as in training
 RENDER_EVERY = 4
+# Aliengoz1-Locomotion-Phase2 (locomotion_env_cfg.py): command limit ranges, history, scales.
+CMD_LIMITS = ((-1.2, 1.2), (-0.7, 0.7), (-1.2, 1.2))
+HISTORY = 5
+ACTION_SCALE = 0.25
+# Settling before the trunk is pinned (WALK -> WORK).
+SETTLE_LIN, SETTLE_ANG, SETTLE_HOLD, SETTLE_MAX = 0.03, 0.05, 0.5, 4.0  # m/s, rad/s, s, s
+# F1 clamp on the trunk (world-frame PID wrench): N/m, N s/m, N/(m s); N m/rad, N m s/rad,
+# N m/(rad s). The gains are applied explicitly once per physics step, so P and D stay well below
+# the step's stability limit (2e4 / 300 on rotation diverged); the integral removes what the arm's
+# reaction would leave as a steady offset.
+PIN_K_LIN, PIN_D_LIN, PIN_I_LIN = 5.0e4, 600.0, 2.0e5
+PIN_K_ROT, PIN_D_ROT, PIN_I_ROT = 5.0e3, 40.0, 2.0e4
 
 
 def log(msg: str) -> None:
@@ -129,17 +172,71 @@ def log(msg: str) -> None:
 
 
 def robot_cfg() -> ArticulationCfg:
-    """UNITREE_ALIENGO_Z1_CFG with the torch instead of the gripper, trunk fixed (F0)."""
+    """UNITREE_ALIENGO_Z1_CFG with the torch instead of the gripper (trunk fixed with --f0)."""
     base = UNITREE_ALIENGO_Z1_CFG
     if not os.path.isfile(WELD_URDF):
         raise FileNotFoundError(f"{WELD_URDF} missing: run scripts/tools/build_aliengo_z1_ros_description.py")
-    spawn = base.spawn.replace(asset_path=WELD_URDF, fix_base=True)
+    spawn = base.spawn.replace(asset_path=WELD_URDF, fix_base=args_cli.f0)
     joint_pos = {k: v for k, v in base.init_state.joint_pos.items() if k != "jointGripper"}
     actuators = {k: v for k, v in base.actuators.items() if k != "gripper"}
     x, y, yaw = args_cli.spawn
     q = quat_from_euler_xyz(torch.tensor(0.0), torch.tensor(0.0), torch.tensor(yaw))
     init = base.init_state.replace(pos=(x, y, base.init_state.pos[2]), rot=tuple(q.tolist()), joint_pos=joint_pos)
     return base.replace(prim_path="{ENV_REGEX_NS}/Robot", spawn=spawn, init_state=init, actuators=actuators)
+
+
+class LegPolicy:
+    """The Aliengoz1-Locomotion-Phase2 policy outside its env: rebuilds the 273-d observation
+    (locomotion_env_cfg.ObservationsCfg.PolicyCfg, without noise) and applies the 12 leg actions.
+
+    Terms, each with HISTORY steps oldest first (Isaac Lab's CircularBuffer) except the command:
+    base_ang_vel*0.2 (3), projected_gravity (3), velocity command (3), joint_pos_rel legs+arm (18),
+    joint_vel_rel legs+arm *0.05 (18), last_action (12)."""
+
+    def __init__(self, robot, path: str, device: str):
+        self.robot = robot
+        self.net = torch.jit.load(path, map_location=device).eval()
+        names = robot.data.joint_names
+        # Same native-order regex matches as the training env (preserve_order=False).
+        self.leg_ids = [i for i, n in enumerate(names) if n.endswith(("_hip_joint", "_thigh_joint", "_calf_joint"))]
+        self.obs_ids = [i for i, n in enumerate(names) if i in self.leg_ids or n in ARM_JOINTS]
+        assert len(self.leg_ids) == 12 and len(self.obs_ids) == 18, names
+        self.default = robot.data.default_joint_pos[:, self.leg_ids]
+        self.action = torch.zeros(1, 12, device=device)
+        self.hist: list[torch.Tensor] | None = None
+
+    def _terms(self, cmd: torch.Tensor) -> list[torch.Tensor]:
+        d = self.robot.data
+        return [
+            d.root_ang_vel_b * 0.2,
+            d.projected_gravity_b,
+            cmd,
+            d.joint_pos[:, self.obs_ids] - d.default_joint_pos[:, self.obs_ids],
+            (d.joint_vel[:, self.obs_ids] - d.default_joint_vel[:, self.obs_ids]) * 0.05,
+            self.action,
+        ]
+
+    def restart(self) -> None:
+        """As after an env reset: history refilled from the next observation; the last action is
+        the one that would hold the current leg pose, so the first target does not jump."""
+        self.action = (self.robot.data.joint_pos[:, self.leg_ids] - self.default) / ACTION_SCALE
+        self.hist = None
+
+    @torch.no_grad()
+    def step(self, cmd: torch.Tensor) -> torch.Tensor:
+        """One 50 Hz step: returns the 12 leg position targets."""
+        terms = self._terms(cmd)
+        if self.hist is None:
+            self.hist = [[t.clone()] * HISTORY for t in terms]
+        else:
+            for h, t in zip(self.hist, terms):
+                h.pop(0)
+                h.append(t.clone())
+        parts = []
+        for k, h in enumerate(self.hist):
+            parts += [h[-1]] if k == 2 else h  # the command has no history
+        self.action = self.net(torch.cat(parts, dim=-1))  # observed as last_action next step
+        return self.default + ACTION_SCALE * self.action
 
 
 @configclass
@@ -204,10 +301,14 @@ def _stamp(t: float) -> TimeMsg:
 class ArmBridge(Node):
     def __init__(self, joint_names: list[str]):
         super().__init__("isaac_arm_bridge")
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.pub_clock = self.create_publisher(Clock, "/clock", 10)
         self.pub_js = self.create_publisher(JointState, "/sim/joint_states", 10)
         self.pub_tcp = self.create_publisher(PoseStamped, "/sim/tcp_pose", 10)
         self.pub_target = self.create_publisher(PoseStamped, "/sim/target_pose", 10)
+        self.pub_imu = self.create_publisher(Imu, "/sim/imu", 10)
+        self.pub_odom = self.create_publisher(Odometry, "/sim/gt_odom", 10)
+        self.pub_mode = self.create_publisher(String, "/sim/mode_state", latched)
         self.torch_on = False
         self.create_subscription(Bool, "/sim/torch", lambda m: setattr(self, "torch_on", m.data), 10)
         self.js = JointState(name=list(joint_names))
@@ -216,6 +317,11 @@ class ArmBridge(Node):
         self.arm_cmd: dict[str, float] = {}
         self.n_cmd = 0
         self.create_subscription(JointState, "/isaac_joint_commands", self._on_cmd, 10)
+        self.cmd_vel = (0.0, 0.0, 0.0)
+        self.cmd_vel_wall = 0.0
+        self.create_subscription(Twist, "/cmd_vel", self._on_cmd_vel, 10)
+        self.mode_req: str | None = None
+        self.create_subscription(String, "/sim/mode", lambda m: setattr(self, "mode_req", m.data.strip()), 10)
 
     def _on_cmd(self, msg: JointState) -> None:
         for n, q in zip(msg.name, msg.position):
@@ -224,6 +330,20 @@ class ArmBridge(Node):
         if self.n_cmd == 0:
             log(f"[INFO] first /isaac_joint_commands: {dict(zip(msg.name, msg.position))}")
         self.n_cmd += 1
+
+    def _on_cmd_vel(self, msg: Twist) -> None:
+        raw = (msg.linear.x, msg.linear.y, msg.angular.z)
+        self.cmd_vel = tuple(min(max(v, lo), hi) for v, (lo, hi) in zip(raw, CMD_LIMITS))
+        self.cmd_vel_wall = time.time()
+
+    def current_cmd_vel(self) -> tuple[float, float, float]:
+        if time.time() - self.cmd_vel_wall > args_cli.cmd_timeout:
+            return (0.0, 0.0, 0.0)
+        return self.cmd_vel
+
+    def publish_mode(self, mode: str, note: str = "") -> None:
+        self.pub_mode.publish(String(data=mode))
+        log(f"[INFO] mode: {mode} {note}")
 
     def publish_target(self, t: float, pos, quat_wxyz) -> None:
         msg = PoseStamped()
@@ -247,6 +367,115 @@ class ArmBridge(Node):
         o.w, o.x, o.y, o.z = tcp_quat_wxyz.tolist()
         self.pub_tcp.publish(self.tcp)
 
+    def publish_base(self, t: float, pos_w, quat_w, lin_vel_b, ang_vel_b, acc_b) -> None:
+        """/sim/imu (trunk frame `base`) and /sim/gt_odom (world -> base, twist in base)."""
+        stamp = _stamp(t)
+        imu = Imu()
+        imu.header.stamp, imu.header.frame_id = stamp, "base"
+        o = imu.orientation
+        o.w, o.x, o.y, o.z = quat_w.tolist()
+        av, la = imu.angular_velocity, imu.linear_acceleration
+        av.x, av.y, av.z = ang_vel_b.tolist()
+        la.x, la.y, la.z = acc_b.tolist()
+        self.pub_imu.publish(imu)
+        od = Odometry()
+        od.header.stamp, od.header.frame_id, od.child_frame_id = stamp, "world", "base"
+        p, o = od.pose.pose.position, od.pose.pose.orientation
+        p.x, p.y, p.z = pos_w.tolist()
+        o.w, o.x, o.y, o.z = quat_w.tolist()
+        lv, av = od.twist.twist.linear, od.twist.twist.angular
+        lv.x, lv.y, lv.z = lin_vel_b.tolist()
+        av.x, av.y, av.z = ang_vel_b.tolist()
+        self.pub_odom.publish(od)
+
+
+class Modes:
+    """walk / settling / work / fallen (doc/design/arm_moveit.md §6). --f0 is always work."""
+
+    def __init__(self, robot, policy: LegPolicy | None, bridge: ArmBridge, arm_ids: list[int]):
+        self.robot, self.policy, self.bridge, self.arm_ids = robot, policy, bridge, arm_ids
+        self.base_id = robot.find_bodies("base")[0][0]
+        self.mode = "work" if policy is None else "walk"
+        self.pin_pose: torch.Tensor | None = None  # root pose (pos, quat wxyz) the trunk is held at
+        self.leg_hold: torch.Tensor | None = None
+        self.still_t = 0.0
+        self.settle_t = 0.0
+        self.max_drift = self.max_tilt = 0.0  # largest trunk offset from the clamp pose (m, rad), §14-5
+
+    def set(self, mode: str) -> None:
+        self.mode = mode
+        d = self.robot.data
+        self.bridge.publish_mode(mode, f"(trunk {[round(v, 3) for v in d.root_pos_w[0].tolist()]},"
+                                       f" gravity_b {[round(v, 2) for v in d.projected_gravity_b[0].tolist()]})")
+
+    def request(self, req: str) -> None:
+        if self.policy is None:
+            log(f"[WARN] /sim/mode {req!r} ignored: --f0 has no policy")
+        elif req == "work" and self.mode == "walk":
+            self.still_t = self.settle_t = 0.0
+            self.set("settling")
+        elif req == "walk" and self.mode in ("work", "settling"):
+            arm = self.robot.data.joint_pos[0, self.arm_ids].tolist()
+            off = max(abs(a - b) for a, b in zip(arm, FOLDED))
+            if self.mode == "work" and off > 0.1:
+                log(f"[WARN] /sim/mode walk refused: arm {off:.2f} rad from folded (fold it first, §6)")
+                return
+            self.pin_pose = self.leg_hold = None
+            self.unpin()
+            self.policy.restart()
+            self.set("walk")
+        elif req not in ("walk", "work"):
+            log(f"[WARN] unknown /sim/mode {req!r}")
+
+    def policy_step(self, dt: float) -> torch.Tensor | None:
+        """At 50 Hz: leg targets while the policy runs (walk, settling), else None."""
+        d = self.robot.data
+        if self.mode != "fallen" and d.projected_gravity_b[0, 2] > -0.5:
+            self.set("fallen")  # tilted beyond 60 deg; the demo resets the sim (§13)
+        if self.mode not in ("walk", "settling"):
+            return None
+        if self.mode == "walk":
+            cmd = self.bridge.current_cmd_vel()
+        else:  # settling: stand still until the trunk is quiet, then pin it where it is
+            cmd = (0.0, 0.0, 0.0)
+            quiet = (d.root_lin_vel_b[0].norm() < SETTLE_LIN) and (d.root_ang_vel_b[0].norm() < SETTLE_ANG)
+            self.still_t = self.still_t + dt if quiet else 0.0
+            self.settle_t += dt
+            if self.still_t >= SETTLE_HOLD or self.settle_t >= SETTLE_MAX:
+                if self.still_t < SETTLE_HOLD:
+                    log("[WARN] trunk did not settle within %.1f s; pinning anyway" % SETTLE_MAX)
+                self.pin_pose = torch.cat([d.root_pos_w, d.root_quat_w], dim=-1).clone()
+                # the policy's last targets, not the joint positions: those sit below the targets
+                # by the load, and holding them would leave the legs limp
+                self.leg_hold = (self.policy.default + ACTION_SCALE * self.policy.action).clone()
+                self.max_drift = self.max_tilt = 0.0
+                self.int_lin = torch.zeros(1, 3, device=d.joint_pos.device)
+                self.int_rot = torch.zeros(1, 3, device=d.joint_pos.device)
+                self.set("work")
+                return None
+        return self.policy.step(torch.tensor([cmd], device=d.joint_pos.device))
+
+    def pin(self) -> None:
+        """Every physics step in work (F1): a stiff spring-damper wrench on the trunk toward the
+        pinned pose, like a clamp. (Writing the root pose back every step instead leaves the arm
+        joints tens of mrad off their targets: the teleport fights the joint drives.)"""
+        if self.mode != "work" or self.pin_pose is None:
+            return
+        d = self.robot.data
+        dp = self.pin_pose[:, :3] - d.root_pos_w
+        rot = axis_angle_from_quat(quat_mul(self.pin_pose[:, 3:], quat_conjugate(d.root_quat_w)))
+        self.max_drift = max(self.max_drift, dp.norm().item())
+        self.max_tilt = max(self.max_tilt, rot.norm().item())
+        self.int_lin += dp * PHYSICS_DT
+        self.int_rot += rot * PHYSICS_DT
+        force = PIN_K_LIN * dp - PIN_D_LIN * d.root_lin_vel_w + PIN_I_LIN * self.int_lin
+        torque = PIN_K_ROT * rot - PIN_D_ROT * d.root_ang_vel_w + PIN_I_ROT * self.int_rot
+        self.robot.set_external_force_and_torque(force[:, None], torque[:, None], body_ids=[self.base_id], is_global=True)
+
+    def unpin(self) -> None:
+        z = torch.zeros(1, 1, 3, device=self.robot.device)
+        self.robot.set_external_force_and_torque(z, z, body_ids=[self.base_id], is_global=True)
+
 
 def main():
     sim = sim_utils.SimulationContext(
@@ -256,6 +485,7 @@ def main():
     t0 = time.time()
     scene = InteractiveScene(scene_cfg())
     sim.reset()
+    scene.update(PHYSICS_DT)  # fill the data buffers before the first policy observation
     log(f"[INFO] scene ({args_cli.env}) loaded in {time.time() - t0:.1f} s")
     if args_cli.env == "warehouse":
         # Does the environment come with colliders (doc/design/arm_moveit.md §4)?
@@ -274,7 +504,7 @@ def main():
     device = sim.device
     names = robot.data.joint_names
     arm_ids = [names.index(n) for n in ARM_JOINTS]
-    # Generalized gravity forces carry 6 root DOFs in front for a floating base (F1, M3).
+    # Generalized gravity forces carry 6 root DOFs in front for a floating base.
     gravity_ids = [i + (0 if robot.is_fixed_base else 6) for i in arm_ids]
     base_id = robot.find_bodies("base")[0][0]
     link6_id = robot.find_bodies("link06")[0][0]
@@ -299,16 +529,38 @@ def main():
     rclpy.init()
     bridge = ArmBridge(names)
     log(f"[INFO] ROS 2 bridge up (domain {os.environ.get('ROS_DOMAIN_ID', '0')}): "
-        "/clock /sim/joint_states /sim/tcp_pose <- /isaac_joint_commands")
+        "/clock /sim/joint_states /sim/tcp_pose /sim/imu /sim/gt_odom <- /isaac_joint_commands /cmd_vel /sim/mode")
+
+    policy = None
+    if not args_cli.f0:
+        path = args_cli.policy if os.path.isabs(args_cli.policy) else os.path.join(REPO_ROOT, args_cli.policy)
+        policy = LegPolicy(robot, path, device)
+        log(f"[INFO] leg policy {path}; joints {names}")
+    modes = Modes(robot, policy, bridge, arm_ids)
+    bridge.publish_mode(modes.mode)
+    if policy is not None and args_cli.mode == "work":
+        modes.request("work")
 
     target = robot.data.default_joint_pos.clone()
     pub_every = max(1, round(1.0 / (args_cli.state_hz * PHYSICS_DT)))
     sim_t, step = 0.0, 0
+    prev_lin_vel_w = robot.data.root_lin_vel_w.clone()
+    drift_report = None
     while simulation_app.is_running():
         loop_start = time.time()
         rclpy.spin_once(bridge, timeout_sec=0.0)
+        if bridge.mode_req is not None:
+            modes.request(bridge.mode_req)
+            bridge.mode_req = None
         for n, q in bridge.arm_cmd.items():
             target[0, names.index(n)] = q
+        if policy is not None and step % DECIMATION == 0:
+            legs = modes.policy_step(DECIMATION * PHYSICS_DT)
+            if legs is not None:
+                target[:, policy.leg_ids] = legs
+            elif modes.leg_hold is not None:
+                target[:, policy.leg_ids] = modes.leg_hold
+        modes.pin()
         robot.set_joint_position_target(target)
         if not args_cli.no_gravity_comp:
             g = robot.root_physx_view.get_gravity_compensation_forces()[:, gravity_ids]
@@ -338,11 +590,26 @@ def main():
                     d.body_pos_w[:, base_id], d.body_quat_w[:, base_id], target_pos_w, target_quat_w
                 )
                 bridge.publish_target(sim_t, w_pos_b[0].cpu(), w_quat_b[0].cpu())
+            # IMU: specific force = acceleration - gravity, in the trunk frame.
+            dt_pub = pub_every * PHYSICS_DT
+            acc_w = (d.root_lin_vel_w - prev_lin_vel_w) / dt_pub
+            acc_w[:, 2] += 9.81
+            prev_lin_vel_w = d.root_lin_vel_w.clone()
+            acc_b = quat_apply_inverse(d.root_quat_w, acc_w)
+            bridge.publish_base(sim_t, d.root_pos_w[0].cpu(), d.root_quat_w[0].cpu(), d.root_lin_vel_b[0].cpu(),
+                                d.root_ang_vel_b[0].cpu(), acc_b[0].cpu())
             # Bead: the GT TCP path while the torch is on.
             p = tuple(tcp_pos_w[0].tolist())
             if draw is not None and bridge.torch_on and last_tcp_w is not None:
                 draw.draw_lines([last_tcp_w], [p], [(1.0, 0.45, 0.05, 1.0)], [6.0])
             last_tcp_w = p if bridge.torch_on else None
+        if modes.mode == "work" and modes.pin_pose is not None and step % 1000 == 0:
+            m = (modes.max_drift, modes.max_tilt)
+            if m != drift_report:
+                drift_report = m
+                log(f"[INFO] F1: max trunk offset from the clamp pose {m[0] * 1000:.3f} mm, {m[1] * 1000:.3f} mrad")
+        if modes.mode != "work":
+            drift_report = None
 
         if not args_cli.no_realtime:
             sleep = PHYSICS_DT - (time.time() - loop_start)
