@@ -76,6 +76,31 @@ class MoveItClient:
         rclpy.spin_until_future_complete(self.node, fut, timeout_sec=timeout)
         return fut.result()
 
+    def clear_world(self) -> bool:
+        """Remove every collision object in the planning scene, also ones other processes added
+        (each weld_once run is a new client; its `plate` / `disc` would otherwise stay)."""
+        from moveit_msgs.msg import PlanningSceneComponents
+        from moveit_msgs.srv import GetPlanningScene
+
+        srv = self.node.create_client(GetPlanningScene, "/get_planning_scene")
+        req = GetPlanningScene.Request()
+        req.components.components = PlanningSceneComponents.WORLD_OBJECT_NAMES
+        res = self._call(srv, req)
+        self.node.destroy_client(srv)
+        names = [o.id for o in res.scene.world.collision_objects]
+        self.objects = set()
+        if not names:
+            return True
+        objs = []
+        for name in names:
+            o = CollisionObject(id=name, operation=CollisionObject.REMOVE)
+            o.header.frame_id = FRAME
+            objs.append(o)
+        scene = PlanningScene(is_diff=True)
+        scene.world.collision_objects = objs
+        scene.robot_state.is_diff = True
+        return self._call(self.scene_srv, ApplyPlanningScene.Request(scene=scene)).success
+
     def set_objects(self, shapes: list, frame_pose: wpc.Pose) -> bool:
         """Make these Box/Cylinder shapes (defined in a frame whose pose in `base` is frame_pose)
         the world of the planning scene: earlier ones from this client are removed first. (Removing

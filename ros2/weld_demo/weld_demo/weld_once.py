@@ -126,6 +126,8 @@ class WeldOnce(Node):
         wp = wpc.make(kind)
         log(f"{kind}: W in base at ({W.p[0]:.3f}, {W.p[1]:.3f}, {W.p[2]:.3f}), {len(wp.segments)} segments")
 
+        if not self.mc.clear_world():
+            self.get_logger().warn("could not clear the planning scene")
         if not self.mc.set_objects([wpc.table_box(h)] + wp.parts, W):
             self.get_logger().error("apply_planning_scene failed")
             return False

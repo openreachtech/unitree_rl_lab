@@ -9,7 +9,8 @@ Everything robot-specific arrives as launch arguments; a robot bringup package
 
 map_file_name:=<path without extension> continues a serialized pose graph (slam_toolbox
 serialize_map) instead of starting empty: the robot is assumed to start where that graph's first
-node was (map_start_at_dock), so every run must start from the same pose.
+node was (map_start_at_dock), so every run must start from the same pose. slam_mode:=localization
+(with map_file_name) localizes in that graph without adding to it.
 """
 
 from launch import LaunchDescription
@@ -25,6 +26,11 @@ def _slam(context, slam_params, base_frame, odom_frame, use_sim_time):
     map_file = context.launch_configurations.get("map_file_name", "")
     if map_file:
         extra = {"map_file_name": map_file, "map_start_at_dock": True}
+    localize = context.launch_configurations.get("slam_mode", "mapping") == "localization"
+    if localize:
+        if not map_file:
+            raise RuntimeError("slam_mode:=localization needs map_file_name")
+        extra["mode"] = "localization"
     max_laser = context.launch_configurations.get("max_laser_range", "")
     if max_laser:
         extra["max_laser_range"] = float(max_laser)
@@ -32,7 +38,7 @@ def _slam(context, slam_params, base_frame, odom_frame, use_sim_time):
     return [
         Node(
             package="slam_toolbox",
-            executable="async_slam_toolbox_node",
+            executable="localization_slam_toolbox_node" if localize else "async_slam_toolbox_node",
             name="slam_toolbox",
             output="screen",
             parameters=[
@@ -101,6 +107,7 @@ def generate_launch_description():
                 " layer that post-processes the scan points this elsewhere and republishes /scan",
             ),
             DeclareLaunchArgument("range_max", default_value="15.0", description="laser scan range_max (m)"),
+            DeclareLaunchArgument("slam_mode", default_value="mapping", description="mapping | localization"),
             DeclareLaunchArgument("max_laser_range", default_value="", description="slam_toolbox override (m)"),
             OpaqueFunction(function=_slam, args=[slam_params, base_frame, odom_frame, use_sim_time]),
         ]

@@ -62,6 +62,21 @@ every sensor type in its table maps to ``<sensor_type>.npy``."""
 class RollingLivoxSensor(LidarSensor):
     """``LidarSensor`` with the scan window advancing once per sensor update."""
 
+    _scene_geometry: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    """Merged scene (points, double-sided triangles) per mesh path, kept for ``set_extra_geometry``."""
+
+    def set_extra_geometry(self, points: np.ndarray, tris: np.ndarray) -> None:
+        """Raycast the merged scene plus these world-frame triangles (made double-sided here), e.g.
+        objects moved after startup. Rebuilds the warp mesh (about a second for a large scene);
+        an empty array goes back to the scene alone. Needs ``combine_scene_meshes``."""
+        path = self.cfg.mesh_prim_paths[0]
+        base_pts, base_tris = RollingLivoxSensor._scene_geometry[path]
+        if len(tris):
+            tris = np.asarray(tris).reshape(-1, 3) + len(base_pts)
+            base_pts = np.concatenate([base_pts, np.asarray(points, dtype=np.float32)])
+            base_tris = np.concatenate([base_tris, tris, tris[:, ::-1]])
+        RayCaster.meshes[path] = convert_to_warp_mesh(base_pts, base_tris.reshape(-1), device=self.device)
+
     def _initialize_warp_meshes(self):
         """Optionally merge every mesh under the target prim into one raycast mesh.
 
@@ -118,6 +133,7 @@ class RollingLivoxSensor(LidarSensor):
             # raycast see exactly what physics collides with.
             tris = np.concatenate([tris, tris[:, ::-1]])
             indices = tris.reshape(-1)
+            RollingLivoxSensor._scene_geometry[mesh_prim_path] = (points, tris)
             RayCaster.meshes[mesh_prim_path] = convert_to_warp_mesh(points, indices, device=self.device)
             print(
                 f"[RollingLivoxSensor] merged {len(points_all)} meshes under {mesh_prim_path}:"

@@ -334,6 +334,11 @@ F1 の実装(M3、2026-12-08):
 - 脚は**ポリシーの最後の目標角**を保持する。関節角そのもの(荷重で目標より縮んでいる)を保持すると脚が力を出さず、
   外力が体重を支えて 5 mm 沈んだ。
 - 結果: 溶接中の胴体のずれは 0.3 mm 以下・0.23 mrad 以下。溶接線からの最大誤差は F0 と同程度(§12)。
+- **M4 で直したこと(2026-12-08)**: 外力は**胴体座標で渡す**。Isaac Lab の `set_external_force_and_torque(is_global=True)` は
+  ワールド → 胴体の変換に使う胴体姿勢を最初の 1 回だけ取ってキャッシュし、更新しない。1 回目の固定は正しく効くが、
+  向きの違う 2 回目以降は見当違いの方向に押して、固定の 1〜2 秒後にロボットを投げ飛ばした(M3 の試験は 1 回ずつだったので出なかった)。
+  あわせて回転ゲインを 2e3 / 10 に下げた(陽的な減衰は D dt / I < 2 で安定。胴体だけだと I_roll = 0.052 kg m² で 40 は 3.8)。
+  溶接中の胴体の傾きは 0.5 mrad 以下。ずれが 3 cm / 0.15 rad を超えたら固定を外してログに残す。
 
 土台を固定するので、WORK 中の腕は歩行ポリシーの学習分布(関節速度 ≤ 0.7 rad/s 等)を気にしなくてよい。
 WALK 中は腕を折り畳み姿勢で止めるので、これも学習分布の中。
@@ -421,7 +426,8 @@ Phase1 ポリシー(既定、§12.2)は 0.2 m/s から止めたときの惰性�
 | `/cmd_vel` | geometry_msgs/Twist | 歩く速度の指令。Nav2 が出す。WALK 中のみ有効、学習範囲でクランプ、タイムアウトで 0 |
 | `/isaac_joint_commands` | sensor_msgs/JointState | 腕 6 関節の目標角度。MoveIt の軌道を ros2_control が刻んで送る |
 | `/sim/mode` | std_msgs/String | `walk` / `work`。work で歩行ポリシー停止・土台固定 |
-| `/sim/place_target` | geometry_msgs/PoseStamped + std_msgs/String | ターゲットを置くワールド座標の位置・向き、種類とサイズ |
+| `/sim/place_target` | std_msgs/String(JSON) | `{"kind", "x", "y", "yaw"}`: ワーク台とワーク W をワールド座標に置く(`--placeable`)。他の種類は床下に退避。`"none"` で全部退避 |
+| `/sim/reset` | std_msgs/String | `stand`: 転倒後、その場で胴体を起こし脚を初期姿勢に戻して walk(§13) |
 
 - move_group も `/sim/joint_states` を読む(remap)。joint_state_broadcaster が出す腕だけの `/joint_states` だと、
   脚関節が 0 扱いになって自己干渉チェックが狂う。
@@ -477,7 +483,7 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
 | M1 | Isaac ブリッジ。平地、土台固定 F0、MoveIt で腕を PTP。倉庫 USD のロード確認 | 腕が追従する。倉庫が使えるか判明。**完了 2026-12-07**:`scripts/ros2/play_ros2_arm.py` + `arm.launch.py hardware:=isaac` で `smoke_test.py` が全部通る。終点の TCP 誤差は FK・Isaac GT とも 0.01 mm 以下(静止時)。倉庫は §14 |
 | M2 | ワーク(line / square / circle)を固定位置に置き、なぞる(F0)。ビード描画。到達性からワーク台の高さとアプローチ距離 d を決める | **TCP 誤差 ≤ 1 cm**。**完了 2026-12-07**:`weld_once` で 3 種とも合格。溶接線からの最大誤差 line 0.20 / square 0.31 / circle 0.45 mm(Isaac GT、10 mm/s 指令、土台 F0) |
 | M3 | WALK / WORK 切り替え(F1)、テレオペで歩いて溶接。MID-360 + RKO-LIO + slam_toolbox で地図を作って保存 | 歩く → 固定 → 溶接 → 歩く が通る。**前半完了 2026-12-08**:1.3 m 先のワークへ歩いて寄せ(`approach`)→ F1 → 溶接 → 歩いて離れる、が 3 種とも通る。寄せは 1 回、溶接線からの最大誤差 line 0.23 / square 0.30 / circle 0.36 mm(ワーク基準、Phase1 ポリシー、§12.2)。後半(地図作り)完了 2026-12-08:倉庫の地図を 3 回の走行で積み上げて保存(§7) |
-| M4 | Nav2 + `weld_demo` 状態機械。ランダム配置 → ナビ → 溶接 → 次へ | デモ完成 |
+| M4 | Nav2 + `weld_demo` 状態機械。ランダム配置 → ナビ → 溶接 → 次へ | デモ完成。**完了 2026-12-08**:倉庫でターゲット 3 個(square / circle / line をランダム配置)を 3/3 合格。溶接線からの最大誤差 0.32 / 0.51 / 0.25 mm、転倒 0、寄せは 1〜2 回(§12.3) |
 | 後 | 前進角付きトーチ姿勢、ワーク位置を知覚で推定(手先カメラ)、現実的な土台固定 F2 | — |
 
 既存チェックポイントの再生だけで全部進められる。訓練が必要になった時点で止めて相談する。
@@ -516,6 +522,31 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
   その URDF ではスポーン直後に転ぶ(訓練 env に同じ URDF を入れると歩けるので、違いはこの点とブリッジ側)。`dont_collapse` を残して解決。
 - **F1**: §6。**誤差の測り方**: `weld_once` は TCP を「ワークから見た位置」で記録する(計画時の W × 今の W⁻¹ × TCP)。
   胴体座標のままだと、固定した胴体が動いても誤差に出ない。
+
+### 12.3 M4 で分かったこと(デモ)
+
+起動: Isaac `play_ros2_arm.py --env warehouse --spawn -10 5 1.5708 --placeable` →
+`ros2 launch aliengo_z1_nav_bringup aliengo_z1_demo.launch.py`(MoveIt + RKO-LIO + slam_toolbox の**ローカライゼーション**モード + Nav2)→
+`ros2 run weld_demo demo`。状態機械(`weld_demo/demo.py`)はターゲットごとに:
+
+1. **PICK**: 地図の空きから、台の周り 0.65 m・立ち位置と待機位置の周り 0.55 m が空いていて、壁の内側、ロボットから 3〜12 m、
+   Nav2 が待機位置まで経路を引ける場所をランダムに選ぶ。向きもランダム
+2. **PLACE**: `/sim/place_target`(地図 → ワールドは起動時の GT と `map→base` から求める。§7 の 7° のずれもここで吸収)
+3. **NAV**: 立ち位置の 0.8 m 後ろ(待機位置)へ Nav2。ゴール判定は位置だけ(0.15 m)なので
+4. **FACE**: その場で旋回して W の向きに合わせる(`/sim/target_pose`)
+5. **APPROACH** / **WELD**: M3 の `approach` と `weld_once` をそのまま子プロセスで実行(`RESULT` 行が採点)
+6. **LEAVE**: walk に戻して 0.7 m 下がる(台の前だと Nav2 が衝突扱いで動けないため)
+
+転倒したら子プロセスを止め、`/sim/reset stand` → 腕を折り畳む → slam_toolbox に GT から `/initialpose` を送り、NAV からやり直す。
+ただし転倒で RKO-LIO のオドメトリが壊れると(M4 の試行 2 で 13 m ずれた)戻らない。転倒は固定のバグ(§6)を直してから出ていない。
+
+そのほかに直したこと:
+- ワーク台は種類ごとに kinematic な剛体で用意し、置くときに姿勢を書き込む。LiDAR のレイキャスト用メッシュ(倉庫を 1 つにまとめたもの)に
+  置いた台の三角形を足して作り直す(`RollingLivoxSensor.set_extra_geometry`)。台が `/scan` と Nav2 のコストマップに出る。
+- `weld_once` は最初にプランニングシーンの物体を全部消す。プロセスごとに作り直すので、前のワークの `plate` が `disc` と重なって残っていた。
+
+残っている課題: Nav2 が「進めない」(`Failed to make progress`)で中断することがある(試行 3 の line で 2 回。3 回目で到着)。
+低速が効かない歩行ポリシーと MPPI の組み合わせ。デモの所要はシム時間で 1 ターゲット 2〜6 分。
 
 ## 13. 決定事項(2026-12-07)
 

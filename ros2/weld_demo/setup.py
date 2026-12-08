@@ -17,6 +17,7 @@ setup(
             "reach_check = weld_demo.reach_check:main",
             "weld_once = weld_demo.weld_once:main",
             "approach = weld_demo.approach:main",
+            "demo = weld_demo.demo:main",
         ],
     },
 )

@@ -28,9 +28,16 @@ Subscribes:
                                                     --cmd_timeout s without a message
   /sim/mode              std_msgs/String            walk / work. work waits for the trunk to settle
                                                     (cmd 0) before pinning; walk needs the arm folded
+  /sim/place_target      std_msgs/String            with --placeable: JSON {"kind": "line"|"square"|
+                                                    "circle"|"none", "x", "y", "yaw"} -- table + workpiece W
+                                                    at world (x, y, table top), yaw; the others parked (M4)
+  /sim/reset             std_msgs/String            "stand": the trunk upright where it is, legs at the
+                                                    default pose, walk (after a fall, §13)
 
 --target spawns a table and a workpiece (ros2/weld_demo/weld_demo/workpieces.py, the same
-definition the ROS side plans with) --target_dist in front of the robot.
+definition the ROS side plans with) --target_dist in front of the robot. --placeable instead spawns
+one set per kind as kinematic bodies, parked under the floor until /sim/place_target moves one in;
+the MID-360 then sees it too (its raycast mesh is rebuilt with the placed shapes).
 
 The robot is the welding flavor of the URDF (gripper -> torch, arm joint friction zeroed), made by
 scripts/tools/build_aliengo_z1_ros_description.py. The arm holds its targets with the PD of
@@ -83,6 +90,7 @@ parser.add_argument(
 )
 parser.add_argument("--spawn", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "YAW"))
 parser.add_argument("--target", choices=["none"] + list(wpc.MAKERS), default="none", help="Workpiece to spawn.")
+parser.add_argument("--placeable", action="store_true", help="All kinds, moved by /sim/place_target (M4).")
 parser.add_argument("--table_height", type=float, default=0.40, help="Table top above the ground (m).")
 parser.add_argument(
     "--target_dist", type=float, default=0.50, help="Workpiece origin W ahead of `base` along its heading (m)."
@@ -152,13 +160,18 @@ from sensor_msgs.msg import Imu, JointState, PointCloud2, PointField
 from std_msgs.msg import Bool, String
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+import json
+
+import numpy as np
+
+from isaaclab.assets import ArticulationCfg, AssetBaseCfg, RigidObjectCfg
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from isaaclab.utils.math import (
     axis_angle_from_quat,
     combine_frame_transforms,
+    euler_xyz_from_quat,
     quat_apply_inverse,
     quat_conjugate,
     quat_mul,
@@ -189,9 +202,12 @@ SETTLE_LIN, SETTLE_ANG, SETTLE_HOLD, SETTLE_MAX = 0.03, 0.05, 0.5, 4.0  # m/s, r
 # F1 clamp on the trunk (world-frame PID wrench): N/m, N s/m, N/(m s); N m/rad, N m s/rad,
 # N m/(rad s). The gains are applied explicitly once per physics step, so P and D stay well below
 # the step's stability limit (2e4 / 300 on rotation diverged); the integral removes what the arm's
-# reaction would leave as a steady offset.
+# reaction would leave as a steady offset. Rotation at K 2e3 / D 10 (was 5e3 / 40): explicit
+# damping is stable for D dt / I < 2 and the trunk alone has I_roll = 0.052 kg m^2 (40 -> 3.8, held
+# only with the legs' help). The trunk still stays within ~0.5 mrad while welding (M4).
 PIN_K_LIN, PIN_D_LIN, PIN_I_LIN = 5.0e4, 600.0, 2.0e5
-PIN_K_ROT, PIN_D_ROT, PIN_I_ROT = 5.0e3, 40.0, 2.0e4
+PIN_K_ROT, PIN_D_ROT, PIN_I_ROT = 2.0e3, 10.0, 1.0e4
+PIN_GIVE_UP = 0.03, 0.15  # m, rad: the clamp is not holding (diverging or pushed): release it
 
 
 def log(msg: str) -> None:
@@ -308,6 +324,60 @@ def add_target(cfg: "WeldSceneCfg") -> None:
         ))
 
 
+def _shape_spawn(shape, rigid: bool):
+    colors = {"table": (0.35, 0.35, 0.38)}
+    common = dict(
+        collision_props=sim_utils.CollisionPropertiesCfg(),
+        visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=colors.get(shape.name, (0.7, 0.7, 0.72)),
+                                                    metallic=0.6),
+    )
+    if rigid:  # kinematic: moved by writing its pose, immovable for the robot
+        common["rigid_props"] = sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True)
+        common["mass_props"] = sim_utils.MassPropertiesCfg(mass=10.0)
+    if isinstance(shape, wpc.Box):
+        return sim_utils.CuboidCfg(size=shape.size, **common)
+    return sim_utils.CylinderCfg(radius=shape.radius, height=shape.height, axis="Z", **common)
+
+
+def target_shapes(kind: str) -> list:
+    return [wpc.table_box(args_cli.table_height)] + wpc.make(kind).parts
+
+
+def parked_pose(i: int) -> "wpc.Pose":
+    """Out of sight under the floor, one spot per kind."""
+    return wpc.Pose((3.0 * i, 0.0, -10.0), (1.0, 0.0, 0.0, 0.0))
+
+
+def add_placeable(cfg: "WeldSceneCfg") -> None:
+    """Every kind's table + parts as kinematic rigid bodies, parked (/sim/place_target moves them)."""
+    for i, kind in enumerate(wpc.MAKERS):
+        for shape in target_shapes(kind):
+            pose = parked_pose(i).compose(shape.pose)
+            setattr(cfg, f"place_{kind}_{shape.name}", RigidObjectCfg(
+                prim_path=f"/World/targets/{kind}_{shape.name}", spawn=_shape_spawn(shape, rigid=True),
+                init_state=RigidObjectCfg.InitialStateCfg(pos=pose.p, rot=pose.q),
+            ))
+
+
+def shape_triangles(shape, pose: "wpc.Pose", n_seg: int = 24) -> tuple[np.ndarray, np.ndarray]:
+    """World-frame triangles of a placed Box / Cylinder (for the LiDAR's raycast mesh)."""
+    if isinstance(shape, wpc.Box):
+        hx, hy, hz = (v / 2 for v in shape.size)
+        local = [(sx * hx, sy * hy, sz * hz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+        tris = [(0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5), (0, 4, 5), (0, 5, 1),
+                (2, 3, 7), (2, 7, 6), (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3)]
+    else:
+        r, hz = shape.radius, shape.height / 2
+        ring = [(r * math.cos(2 * math.pi * k / n_seg), r * math.sin(2 * math.pi * k / n_seg)) for k in range(n_seg)]
+        local = [(x, y, -hz) for x, y in ring] + [(x, y, hz) for x, y in ring] + [(0, 0, -hz), (0, 0, hz)]
+        tris = []
+        for k in range(n_seg):
+            k1 = (k + 1) % n_seg
+            tris += [(k, k1, n_seg + k1), (k, n_seg + k1, n_seg + k), (2 * n_seg, k1, k), (2 * n_seg + 1, n_seg + k, n_seg + k1)]
+    pts = [pose.compose(wpc.Pose(p)).p for p in local]
+    return np.asarray(pts, dtype=np.float32), np.asarray(tris, dtype=np.int64)
+
+
 def lidar_mount() -> tuple[tuple, tuple]:
     """base -> lidar from the welding URDF's `lidar_joint`, so the sim and TF agree."""
     import xml.etree.ElementTree as ET
@@ -348,6 +418,8 @@ def scene_cfg() -> WeldSceneCfg:
         cfg.mid360 = mid360_cfg("/World/ground" if args_cli.env == "flat" else "/World/warehouse")
     if args_cli.target != "none":
         add_target(cfg)
+    if args_cli.placeable:
+        add_placeable(cfg)
     if args_cli.env == "flat":
         cfg.ground = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg())
     else:
@@ -392,6 +464,20 @@ class ArmBridge(Node):
         self.create_subscription(Twist, "/cmd_vel", self._on_cmd_vel, 10)
         self.mode_req: str | None = None
         self.create_subscription(String, "/sim/mode", lambda m: setattr(self, "mode_req", m.data.strip()), 10)
+        self.place_req: dict | None = None
+        self.create_subscription(String, "/sim/place_target", self._on_place, 10)
+        self.reset_req: str | None = None
+        self.create_subscription(String, "/sim/reset", lambda m: setattr(self, "reset_req", m.data.strip()), 10)
+
+    def _on_place(self, msg: String) -> None:
+        try:
+            req = json.loads(msg.data)
+            kind = req["kind"]
+            if kind != "none" and kind not in wpc.MAKERS:
+                raise ValueError(f"unknown kind {kind!r}")
+            self.place_req = req
+        except (ValueError, KeyError, TypeError) as e:
+            log(f"[WARN] /sim/place_target {msg.data!r} ignored: {e}")
 
     def _on_cmd(self, msg: JointState) -> None:
         for n, q in zip(msg.name, msg.position):
@@ -489,10 +575,10 @@ class Modes:
         self.settle_t = 0.0
         self.max_drift = self.max_tilt = 0.0  # largest trunk offset from the clamp pose (m, rad), §14-5
 
-    def set(self, mode: str) -> None:
+    def set(self, mode: str, note: str = "") -> None:
         self.mode = mode
         d = self.robot.data
-        self.bridge.publish_mode(mode, f"(trunk {[round(v, 3) for v in d.root_pos_w[0].tolist()]},"
+        self.bridge.publish_mode(mode, f"{note}(trunk {[round(v, 3) for v in d.root_pos_w[0].tolist()]},"
                                        f" gravity_b {[round(v, 2) for v in d.projected_gravity_b[0].tolist()]})")
 
     def request(self, req: str) -> None:
@@ -553,15 +639,48 @@ class Modes:
         rot = axis_angle_from_quat(quat_mul(self.pin_pose[:, 3:], quat_conjugate(d.root_quat_w)))
         self.max_drift = max(self.max_drift, dp.norm().item())
         self.max_tilt = max(self.max_tilt, rot.norm().item())
+        if self.max_drift > PIN_GIVE_UP[0] or self.max_tilt > PIN_GIVE_UP[1]:
+            log(f"[WARN] F1 clamp released: trunk {dp[0].tolist()} m, {rot[0].tolist()} rad off the clamp pose,"
+                f" lin vel {d.root_lin_vel_w[0].tolist()}, ang vel {d.root_ang_vel_w[0].tolist()}")
+            self.pin_pose = None
+            self.unpin()
+            return
         self.int_lin += dp * PHYSICS_DT
         self.int_rot += rot * PHYSICS_DT
         force = PIN_K_LIN * dp - PIN_D_LIN * d.root_lin_vel_w + PIN_I_LIN * self.int_lin
         torque = PIN_K_ROT * rot - PIN_D_ROT * d.root_ang_vel_w + PIN_I_ROT * self.int_rot
-        self.robot.set_external_force_and_torque(force[:, None], torque[:, None], body_ids=[self.base_id], is_global=True)
+        # In the trunk frame: with is_global=True Isaac Lab's wrench composer converts with a trunk pose
+        # it caches once and never refreshes, so every clamp after the first one pushed in the first
+        # clamp's directions (it flipped the robot at the 2nd target of M4 run 1/2).
+        q = d.body_quat_w[:, self.base_id]
+        force_b, torque_b = quat_apply_inverse(q, force), quat_apply_inverse(q, torque)
+        self.robot.set_external_force_and_torque(force_b[:, None], torque_b[:, None], body_ids=[self.base_id])
 
     def unpin(self) -> None:
         z = torch.zeros(1, 1, 3, device=self.robot.device)
-        self.robot.set_external_force_and_torque(z, z, body_ids=[self.base_id], is_global=True)
+        self.robot.set_external_force_and_torque(z, z, body_ids=[self.base_id])
+
+    def stand_up(self) -> torch.Tensor:
+        """/sim/reset stand: the trunk upright at the spawn height where it is (same x, y, yaw), at
+        rest, legs at the default pose (the arm stays as it is), then walk. Returns the leg targets."""
+        d = self.robot.data
+        root = d.default_root_state.clone()
+        yaw = euler_xyz_from_quat(d.root_quat_w)[2]
+        zero = torch.zeros_like(yaw)
+        root[:, :2] = d.root_pos_w[:, :2]
+        root[:, 3:7] = quat_from_euler_xyz(zero, zero, yaw)
+        root[:, 7:] = 0.0
+        self.robot.write_root_pose_to_sim(root[:, :7])
+        self.robot.write_root_velocity_to_sim(root[:, 7:])
+        legs = self.policy.leg_ids
+        jp = d.joint_pos.clone()
+        jp[:, legs] = d.default_joint_pos[:, legs]
+        self.robot.write_joint_state_to_sim(jp, torch.zeros_like(jp))
+        self.pin_pose = self.leg_hold = None
+        self.unpin()
+        self.policy.restart()
+        self.set("walk", "(reset: stood up in place) ")
+        return jp[:, legs]
 
 
 def main():
@@ -601,6 +720,9 @@ def main():
     W = target_world_pose()
     target_pos_w = torch.tensor([W.p], device=device)
     target_quat_w = torch.tensor([W.q], device=device)
+    target_active = args_cli.target != "none"
+    placeable = {kind: [(scene[f"place_{kind}_{sh.name}"], sh) for sh in target_shapes(kind)]
+                 for kind in wpc.MAKERS} if args_cli.placeable else {}
     try:
         from isaacsim.core.utils.extensions import enable_extension as _enable
 
@@ -646,6 +768,39 @@ def main():
         if bridge.mode_req is not None:
             modes.request(bridge.mode_req)
             bridge.mode_req = None
+        if bridge.reset_req is not None:
+            if bridge.reset_req == "stand" and policy is not None:
+                target[:, policy.leg_ids] = modes.stand_up()
+            else:
+                log(f"[WARN] /sim/reset {bridge.reset_req!r} ignored (only 'stand', not with --f0)")
+            bridge.reset_req = None
+        if bridge.place_req is not None:
+            req, bridge.place_req = bridge.place_req, None
+            if not placeable:
+                log("[WARN] /sim/place_target ignored: start with --placeable")
+            else:
+                W = wpc.Pose((float(req.get("x", 0.0)), float(req.get("y", 0.0)), args_cli.table_height),
+                             wpc.quat_from_yaw(float(req.get("yaw", 0.0))))
+                tri_pts, tri_idx, n = [], [], 0
+                for i, (kind, objs) in enumerate(placeable.items()):
+                    here = kind == req["kind"]
+                    for obj, sh in objs:
+                        pose = (W if here else parked_pose(i)).compose(sh.pose)
+                        obj.write_root_pose_to_sim(torch.tensor([list(pose.p) + list(pose.q)], device=device))
+                        if here:
+                            pts, tris = shape_triangles(sh, pose)
+                            tri_pts.append(pts)
+                            tri_idx.append(tris + n)
+                            n += len(pts)
+                target_active = req["kind"] != "none"
+                target_pos_w = torch.tensor([W.p], device=device)
+                target_quat_w = torch.tensor([W.q], device=device)
+                if scanner is not None:
+                    t_mesh = time.time()
+                    scanner.set_extra_geometry(np.concatenate(tri_pts) if tri_pts else np.zeros((0, 3), np.float32),
+                                               np.concatenate(tri_idx) if tri_idx else np.zeros((0, 3), np.int64))
+                    log(f"[INFO] LiDAR mesh rebuilt in {time.time() - t_mesh:.1f} s")
+                log(f"[INFO] target {req['kind']} at world ({W.p[0]:.2f}, {W.p[1]:.2f}), yaw {req.get('yaw', 0.0):.3f}")
         for n, q in bridge.arm_cmd.items():
             target[0, names.index(n)] = q
         if policy is not None and step % DECIMATION == 0:
@@ -679,7 +834,7 @@ def main():
                 d.body_pos_w[:, base_id], d.body_quat_w[:, base_id], tcp_pos_w, tcp_quat_w
             )
             bridge.publish(sim_t, d.joint_pos[0].cpu(), d.joint_vel[0].cpu(), tcp_pos_b[0].cpu(), tcp_quat_b[0].cpu())
-            if args_cli.target != "none":
+            if target_active:
                 w_pos_b, w_quat_b = subtract_frame_transforms(
                     d.body_pos_w[:, base_id], d.body_quat_w[:, base_id], target_pos_w, target_quat_w
                 )
