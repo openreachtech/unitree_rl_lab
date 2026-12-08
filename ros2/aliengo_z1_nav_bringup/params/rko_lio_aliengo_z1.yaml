@@ -1,0 +1,28 @@
+# RKO-LIO on the Aliengo+Z1 sim bridge (scripts/ros2/play_ros2_arm.py), the same odometry path as
+# go2_nav_bringup/params/rko_lio_go2.yaml (feat/vlfm) -- see that file for the history behind
+# each value. Everything lives here: rko_lio's launch takes per-parameter overrides only from its
+# own command line, so config_file is the one input an include passes through.
+# Extrinsics come from TF: robot_state_publisher gives base->lidar (welding URDF `lidar_joint`);
+# /sim/imu is stamped in `base` itself.
+
+imu_topic: /sim/imu
+lidar_topic: /utlidar/cloud
+base_frame: base
+autodetect: false
+rviz: false
+
+odom_topic: /odometry/filtered
+odom_frame: odom
+publish_local_map: false
+publish_deskewed_scan: false
+
+# The sim cloud is already motion-corrected into the end-of-sweep pose, no per-point time.
+deskew: false
+double_downsample: true
+# The sim IMU has no bias; estimating one from the noisy first samples went badly on Go2.
+initialization_phase: false
+# The warehouse is a 32 x 54 m hall: coarser voxels and longer range than the Go2's apartment.
+voxel_size: 0.5
+min_range: 0.3
+max_range: 20.0
+max_num_threads: 6

@@ -357,11 +357,26 @@ feat/vlfm の `vlfm_nav_bringup` はロボット非依存に作ってある(ロ�
     転倒判定は IMU の傾き(ROS 側で完結)。
   - フロンティアが残らなくなるか、RViz で見て十分になったら完成。占有格子(`.pgm/.yaml`)とポーズグラフの両方を保存する。
   デモ本番は slam_toolbox のローカライゼーションモードで保存地図に対する自己位置(`map→odom`)を出す。
+  **実装(M3、2026-12-08)**: `ros2 launch aliengo_z1_nav_bringup aliengo_z1_mapping.launch.py [continue:=true]`。
+  - 点群: ブリッジが MID-360(`/utlidar/cloud`、5 スキャン積算で 10 Hz、`lidar` 座標)と、重力方向でワールド z 0.06〜0.85 m に絞った
+    `/utlidar/cloud_band` を出す。後者を `pointcloud_to_laserscan` で `/scan_raw` にし、`scan_fill` が inf を `range_max - 0.05` に置き換えて `/scan`。
+    inf のままだと slam_toolbox が「何も見えない方向」を空きとして塗らず、地図の大半が未知のまま残った。
+    帯の下端は最初 0.15 m(feat/vlfm と同じ)だったが、Nav2 に見えない低い散らかりに突っ込んで転んだので 0.06 m に下げた。
+  - slam_toolbox: `max_laser_range` 20 m(scan の range_max 30 m より短くして、埋めた読みは空きとしてだけ使う)。
+    `map_file_name` + `map_start_at_dock` で前回のポーズグラフから続ける。
+  - `map_keeper`: 20 s ごとにスナップショットを非同期で保存、`/sim/imu` の傾き 30° 超で転倒と判定。
+    `/map_keeper/finish` で終了処理を始め、転倒の 5 s 以上前のスナップショット(転倒なしなら最新)を本命に昇格し、転倒なしのときだけ `.pgm/.yaml` も書く。
+  - `pose_check`: 10 s ごとに odom / map の自己位置を GT(最初の GT からの相対)と比べてログに出す(評価用)。
+  - 結果: 10 分の走行 3 回(1 回は 58 s で散らかりに突っ込んで転倒 → スナップショットで巻き戻し)。
+    転倒なしの走行で GT との誤差は odom 0.47 m / 4.9°、map 0.39 m / 4.8° 以下。地図は倉庫の壁・棚 5 列が取れて、未知 3%。
+    開いた出入口から inf の読みで外が空きとして塗られる漏れが残る(Nav2 の経路には影響しない)。
 - **Nav2**: `nav.launch.py`(MPPI)。footprint はアーム折り畳み時の外形、速度範囲は歩行ポリシーの学習範囲から。
 - **アプローチ姿勢**: ターゲットの正面、M2 で決める距離 d の位置でターゲットを向く。到達誤差は数 cm でよい(§5.2)。
   最後の寄せは Nav2 ではなく `weld_demo approach` が `/sim/target_pose` を見て行う(§7.1)。
 - **地図座標とシムのワールド座標**: `weld_demo` は地図座標で置き場所を選ぶが、Isaac はワールド座標で置く。
   地図の原点はスポーン地点に固定されるので、既知のスポーン姿勢で変換する(`/sim/place_target` はワールド座標で送る)。
+  **注意**: 指令の yaw 90° でスポーンしても、落とした直後の着地で **約 97°** に回って止まる(毎回ほぼ同じ)。
+  地図の座標はこの止まった姿勢が基準なので、ワールドから見て約 7° 回っている。変換には指令値ではなく、ROS 側の起動時の GT 姿勢を使う。
 
 ### 7.1 最後の寄せ(`weld_demo approach`、M3)
 
@@ -461,7 +476,7 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
 | M0 | apt 導入。description(トーチ付き)+ moveit_config。**Isaac なし**で mock hardware を使い RViz から計画・実行 | RViz で PTP / LIN / CIRC が動く。**完了 2026-12-07**:`scripts/smoke_test.py` が PTP→LIN 5 cm→円 r 3 cm(LIN+CIRC×4)→PTP を通す。終点の TCP 誤差は 0 mm(mock) |
 | M1 | Isaac ブリッジ。平地、土台固定 F0、MoveIt で腕を PTP。倉庫 USD のロード確認 | 腕が追従する。倉庫が使えるか判明。**完了 2026-12-07**:`scripts/ros2/play_ros2_arm.py` + `arm.launch.py hardware:=isaac` で `smoke_test.py` が全部通る。終点の TCP 誤差は FK・Isaac GT とも 0.01 mm 以下(静止時)。倉庫は §14 |
 | M2 | ワーク(line / square / circle)を固定位置に置き、なぞる(F0)。ビード描画。到達性からワーク台の高さとアプローチ距離 d を決める | **TCP 誤差 ≤ 1 cm**。**完了 2026-12-07**:`weld_once` で 3 種とも合格。溶接線からの最大誤差 line 0.20 / square 0.31 / circle 0.45 mm(Isaac GT、10 mm/s 指令、土台 F0) |
-| M3 | WALK / WORK 切り替え(F1)、テレオペで歩いて溶接。MID-360 + RKO-LIO + slam_toolbox で地図を作って保存 | 歩く → 固定 → 溶接 → 歩く が通る。**前半完了 2026-12-08**:1.3 m 先のワークへ歩いて寄せ(`approach`)→ F1 → 溶接 → 歩いて離れる、が 3 種とも通る。寄せは 1 回、溶接線からの最大誤差 line 0.23 / square 0.30 / circle 0.36 mm(ワーク基準、Phase1 ポリシー、§12.2)。地図作りは未 |
+| M3 | WALK / WORK 切り替え(F1)、テレオペで歩いて溶接。MID-360 + RKO-LIO + slam_toolbox で地図を作って保存 | 歩く → 固定 → 溶接 → 歩く が通る。**前半完了 2026-12-08**:1.3 m 先のワークへ歩いて寄せ(`approach`)→ F1 → 溶接 → 歩いて離れる、が 3 種とも通る。寄せは 1 回、溶接線からの最大誤差 line 0.23 / square 0.30 / circle 0.36 mm(ワーク基準、Phase1 ポリシー、§12.2)。後半(地図作り)完了 2026-12-08:倉庫の地図を 3 回の走行で積み上げて保存(§7) |
 | M4 | Nav2 + `weld_demo` 状態機械。ランダム配置 → ナビ → 溶接 → 次へ | デモ完成 |
 | 後 | 前進角付きトーチ姿勢、ワーク位置を知覚で推定(手先カメラ)、現実的な土台固定 F2 | — |
 
@@ -525,4 +540,5 @@ URDF: `/home/tak/unitree/unitree_model_ort/AliengoZ1/urdf/aliengo_z1.urdf`(+ `me
 4. ~~トーチ先端とターゲットの衝突判定の外し方(ACM)~~ → ACM は使わない。ノズルを先細りにした(§5.4)
 5. ~~F1(実行中の土台固定)で 1 cm に収まるか~~ → **収まる**(M3、2026-12-08): 外力クランプで胴体のずれ 0.3 mm 以下、
    溶接線からの最大誤差 0.53 mm 以下(§6)
-6. Aliengo の歩行ポリシーが環境内で転ばずに歩けるか → M3 の地図作りで判明
+6. ~~Aliengo の歩行ポリシーが環境内で転ばずに歩けるか~~ → **平らな通路なら歩ける**(M3、2026-12-08)。
+   床の低い散らかりは見えないと転ぶので、scan の帯を床 0.06 m まで下げた(§7)。転んだ走行は地図をスナップショットまで巻き戻す

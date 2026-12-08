@@ -1,0 +1,23 @@
+# Aliengo+Z1 robot-layer contract for the vlfm_nav stack (vlfm_nav_bringup/README.md).
+/**:
+  ros__parameters:
+    robot:
+      base_frame: "base"
+      odom_frame: "odom"
+      lidar_frame: "lidar" # welding URDF `lidar` link (trunk nose, pitched like Go2's L1)
+    topics:
+      pointcloud: "/utlidar/cloud" # full returns -- RKO-LIO
+      pointcloud_band: "/utlidar/cloud_band" # world z 0.06-0.85 m -- pointcloud_to_laserscan
+      odometry: "/odometry/filtered"
+      cmd_vel: "/cmd_vel"
+    # play_ros2_arm.py CMD_LIMITS (inside both locomotion phases' training ranges)
+    cmd_limits:
+      lin_vel_x: [-1.2, 1.2]
+      lin_vel_y: [-0.7, 0.7]
+      ang_vel_z: [-1.2, 1.2]
+    footprint:
+      length: 0.80
+      width: 0.44
+    scan_band: # base frame; the real height cut is the bridge's world-z band
+      min_height: -0.4
+      max_height: 0.7

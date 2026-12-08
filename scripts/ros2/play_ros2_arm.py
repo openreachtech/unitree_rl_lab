@@ -99,6 +99,31 @@ parser.add_argument(
     help="TorchScript leg policy (Aliengoz1-Locomotion-Phase1/2 export), relative to the repo root or absolute.",
 )
 parser.add_argument("--cmd_timeout", type=float, default=0.5, help="/cmd_vel older than this (s) -> zero.")
+parser.add_argument(
+    "--min_walk_speed",
+    type=float,
+    default=0.15,
+    help="A nonzero /cmd_vel slower than this (linear norm) is scaled up to it, direction kept: the"
+    " Phase1 policy stands still at 0.1 m/s and walks from 0.15 (§12.2). 0 disables.",
+)
+parser.add_argument(
+    "--min_walk_wz",
+    type=float,
+    default=0.3,
+    help="Same for a turn in place (linear ~0): Phase1 barely turns right below 0.3 rad/s. 0 disables.",
+)
+parser.add_argument("--no_lidar", action="store_true", help="No MID-360 (no /utlidar/cloud).")
+parser.add_argument(
+    "--cloud_z_band",
+    type=float,
+    nargs=2,
+    default=(0.06, 0.85),
+    metavar=("MIN", "MAX"),
+    help="World-z band (m) of /utlidar/cloud_band, the pointcloud_to_laserscan input (gravity-aligned,"
+    " as feat/vlfm play_ros2.py). Floor 0.06 m: the warehouse floor is flat and the Phase1 policy"
+    " steps over nothing -- at 0.15 it walked into low clutter Nav2 could not see and fell (M3).",
+)
+parser.add_argument("--cloud_accum_steps", type=int, default=5, help="50 Hz scans per cloud (5 = 10 Hz).")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -121,9 +146,9 @@ from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import Imu, JointState
+from sensor_msgs.msg import Imu, JointState, PointCloud2, PointField
 from std_msgs.msg import Bool, String
 
 import isaaclab.sim as sim_utils
@@ -142,6 +167,7 @@ from isaaclab.utils.math import (
 )
 
 from unitree_rl_lab.assets.robots.unitree import UNITREE_ALIENGO_Z1_CFG
+from unitree_rl_lab.sensors import LivoxPatternCfg, RollingLivoxSensorCfg
 
 ARM_JOINTS = [f"joint{i}" for i in range(1, 7)]
 # link06 -> tcp, as in build_aliengo_z1_ros_description.py: flange 0.051 + torch 0.20 + stick-out
@@ -282,9 +308,44 @@ def add_target(cfg: "WeldSceneCfg") -> None:
         ))
 
 
+def lidar_mount() -> tuple[tuple, tuple]:
+    """base -> lidar from the welding URDF's `lidar_joint`, so the sim and TF agree."""
+    import xml.etree.ElementTree as ET
+
+    joint = next(j for j in ET.parse(WELD_URDF).getroot().iter("joint") if j.get("name") == "lidar_joint")
+    origin = joint.find("origin")
+    xyz = tuple(float(v) for v in origin.get("xyz").split())
+    r, p, y = (float(v) for v in origin.get("rpy").split())
+    q = quat_from_euler_xyz(torch.tensor(r), torch.tensor(p), torch.tensor(y))
+    return xyz, tuple(q.tolist())
+
+
+def mid360_cfg(mesh_path: str) -> RollingLivoxSensorCfg:
+    """MID-360 as in feat/vlfm (velocity_env_cfg_mid360.py): the recorded non-repetitive pattern,
+    4,000 rows per 50 Hz step (the real 200k pts/s) cast at every 2nd point, no noise, the robot
+    itself transparent. Raycast against every mesh under mesh_path, merged."""
+    pos, rot = lidar_mount()
+    return RollingLivoxSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/base",
+        offset=RollingLivoxSensorCfg.OffsetCfg(pos=pos, rot=rot),
+        ray_alignment="base",
+        pattern_cfg=LivoxPatternCfg(sensor_type="mid360", samples=4000, downsample=2),
+        mesh_prim_paths=[mesh_path],
+        combine_scene_meshes=True,
+        max_distance=30.0,  # MID-360: 40 m at 10 % reflectivity; the warehouse hall is 54 m long
+        min_range=0.2,
+        return_pointcloud=False,
+        pointcloud_in_world_frame=False,
+        enable_sensor_noise=False,
+        update_frequency=50.0,
+    )
+
+
 def scene_cfg() -> WeldSceneCfg:
     cfg = WeldSceneCfg(num_envs=1, env_spacing=0.0)
     cfg.robot = robot_cfg()
+    if not args_cli.no_lidar:
+        cfg.mid360 = mid360_cfg("/World/ground" if args_cli.env == "flat" else "/World/warehouse")
     if args_cli.target != "none":
         add_target(cfg)
     if args_cli.env == "flat":
@@ -312,6 +373,12 @@ class ArmBridge(Node):
         self.pub_imu = self.create_publisher(Imu, "/sim/imu", 10)
         self.pub_odom = self.create_publisher(Odometry, "/sim/gt_odom", 10)
         self.pub_mode = self.create_publisher(String, "/sim/mode_state", latched)
+        self.pub_cloud = self.create_publisher(PointCloud2, "/utlidar/cloud", qos_profile_sensor_data)
+        self.pub_cloud_band = self.create_publisher(PointCloud2, "/utlidar/cloud_band", qos_profile_sensor_data)
+        self.cloud = PointCloud2(height=1, is_bigendian=False, point_step=12, is_dense=True)
+        self.cloud.header.frame_id = "lidar"
+        self.cloud.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
+                             for i, n in enumerate("xyz")]
         self.torch_on = False
         self.create_subscription(Bool, "/sim/torch", lambda m: setattr(self, "torch_on", m.data), 10)
         self.js = JointState(name=list(joint_names))
@@ -340,9 +407,16 @@ class ArmBridge(Node):
         self.cmd_vel_wall = time.time()
 
     def current_cmd_vel(self) -> tuple[float, float, float]:
+        """Latest /cmd_vel, 0 when stale, small commands lifted past the policy's deadband."""
         if time.time() - self.cmd_vel_wall > args_cli.cmd_timeout:
             return (0.0, 0.0, 0.0)
-        return self.cmd_vel
+        vx, vy, wz = self.cmd_vel
+        lin = math.hypot(vx, vy)
+        if 0.02 < lin < args_cli.min_walk_speed:
+            vx, vy = vx * args_cli.min_walk_speed / lin, vy * args_cli.min_walk_speed / lin
+        elif lin <= 0.02 and 0.02 < abs(wz) < args_cli.min_walk_wz:
+            wz = math.copysign(args_cli.min_walk_wz, wz)
+        return (vx, vy, wz)
 
     def publish_mode(self, mode: str, note: str = "") -> None:
         self.pub_mode.publish(String(data=mode))
@@ -369,6 +443,16 @@ class ArmBridge(Node):
         p.x, p.y, p.z = tcp_pos.tolist()
         o.w, o.x, o.y, o.z = tcp_quat_wxyz.tolist()
         self.pub_tcp.publish(self.tcp)
+
+    def publish_cloud(self, t: float, xyz, band) -> None:
+        """xyz: (N, 3) float32 in the `lidar` frame; band: mask for /utlidar/cloud_band."""
+        msg = self.cloud
+        msg.header.stamp = _stamp(t)
+        for pub, pts in ((self.pub_cloud, xyz), (self.pub_cloud_band, xyz[band])):
+            msg.width = len(pts)
+            msg.row_step = msg.point_step * msg.width
+            msg.data = pts.tobytes()
+            pub.publish(msg)
 
     def publish_base(self, t: float, pos_w, quat_w, lin_vel_b, ang_vel_b, acc_b) -> None:
         """/sim/imu (trunk frame `base`) and /sim/gt_odom (world -> base, twist in base)."""
@@ -548,6 +632,13 @@ def main():
     pub_every = max(1, round(1.0 / (args_cli.state_hz * PHYSICS_DT)))
     sim_t, step = 0.0, 0
     prev_lin_vel_w = robot.data.root_lin_vel_w.clone()
+    scanner = None if args_cli.no_lidar else scene.sensors["mid360"]
+    if scanner is not None:
+        mount_quat = torch.tensor([scanner.cfg.offset.rot], device=device)
+        max_range = float(scanner.cfg.max_distance)
+        log(f"[INFO] MID-360 at {scanner.cfg.offset.pos} -> /utlidar/cloud{{,_band}} (frame lidar),"
+            f" band world z {tuple(args_cli.cloud_z_band)}")
+    cloud_buf: list[torch.Tensor] = []
     drift_report = None
     while simulation_app.is_running():
         loop_start = time.time()
@@ -606,6 +697,25 @@ def main():
             if draw is not None and bridge.torch_on and last_tcp_w is not None:
                 draw.draw_lines([last_tcp_w], [p], [(1.0, 0.45, 0.05, 1.0)], [6.0])
             last_tcp_w = p if bridge.torch_on else None
+
+        # MID-360 (as feat/vlfm play_ros2.py): collect each 50 Hz scan's world-frame returns and
+        # publish one full elevation sweep (cloud_accum_steps) in the lidar frame at the sweep's
+        # end, i.e. deskewed into the end-of-sweep pose. No per-point time: RKO-LIO deskew off.
+        if scanner is not None and step % DECIMATION == 0:
+            hits_w = scanner.data.ray_hits_w[0]
+            sensor_pos = scanner._get_true_sensor_pos()[0]
+            dist = (hits_w - sensor_pos).norm(dim=-1)
+            keep = torch.isfinite(hits_w).all(dim=-1) & (dist >= scanner.cfg.min_range) & (dist < max_range - 1e-3)
+            cloud_buf.append(hits_w[keep])
+            if len(cloud_buf) >= args_cli.cloud_accum_steps:
+                hits = torch.cat(cloud_buf)
+                cloud_buf.clear()
+                rel = hits - sensor_pos
+                p_base = quat_apply_inverse(scanner.data.quat_w[0].expand(len(rel), 4), rel)
+                p_lidar = quat_apply_inverse(mount_quat.expand(len(rel), 4), p_base)
+                lo, hi = args_cli.cloud_z_band
+                band = ((hits[:, 2] >= lo) & (hits[:, 2] <= hi)).cpu().numpy()
+                bridge.publish_cloud(sim_t, p_lidar.cpu().numpy().astype("float32"), band)
         if modes.mode == "work" and modes.pin_pose is not None and step % 1000 == 0:
             m = (modes.max_drift, modes.max_tilt)
             if m != drift_report:
