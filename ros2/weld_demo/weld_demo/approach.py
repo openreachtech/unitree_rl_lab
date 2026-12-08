@@ -7,13 +7,12 @@ around it is per workpiece (WINDOWS, from reach_check with the walking stance's 
 in for perception), drives /cmd_vel, then asks the bridge for /sim/mode work and waits for
 /sim/mode_state work.
 
-The leg policy does not walk below ~0.2 m/s and moves in whole steps (a 0.25 m/s pulse of any
-length moves the trunk 0 to 15 cm; M3, 2026-12-08), so it cannot creep the last centimeters.
-Instead each round walks in from behind the goal at v_approach (a speed it tracks), steering y and
-yaw on the way, and drops the command `coast` m before the goal. Then it stands, settles and
-measures. Inside the reach window: pin. Otherwise back up `backoff` m and go again. Where the trunk
-ends up scatters by about +-5 cm in x round to round (it may step back while settling), so the
-coast is a fixed mean and a miss is simply retried.
+The leg policy moves in whole steps: even a short command moves the trunk 10 cm or more, so it
+cannot creep the last centimeters (M3, 2026-12-08). Instead each round walks in from behind the
+goal at v_approach, steering y and yaw on the way, and drops the command `coast` m before the goal.
+Then it stands, settles and measures. Inside the reach window: pin. Otherwise back up `backoff` m
+and go again. With the Phase1 policy at 0.2 m/s the coast is 4-5.5 cm every time, so the first
+round lands within +-1 cm; Phase2 walks only from ~0.3 m/s and its coast scatters by +-5 cm.
 """
 
 from __future__ import annotations
@@ -51,8 +50,8 @@ class Approach(Node):
         p("tol_x", -1.0)  # m; < 0: from WINDOWS
         p("tol_y", 0.035)
         p("tol_yaw", 0.07)  # rad
-        p("v_approach", 0.35)  # m/s, tracked well by the policy
-        p("coast", 0.02)  # m the trunk travels on average after the command drops
+        p("v_approach", 0.20)  # m/s; Phase1 tracks it (0.15), Phase2 needs ~0.35
+        p("coast", 0.05)  # m the trunk travels after the command drops (Phase1 at 0.2 m/s: 4-5.5)
         p("backoff", 0.30)  # m behind the goal to restart from
         p("vy_max", 0.3)
         p("w_max", 0.6)

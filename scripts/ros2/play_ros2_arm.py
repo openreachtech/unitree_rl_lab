@@ -1,7 +1,9 @@
 """Isaac side of the Aliengo+Z1 welding demo: walking legs, the arm under MoveIt 2.
 
 doc/design/arm_moveit.md §3, §6, §8. Two modes, switched by /sim/mode (§6):
-  walk  the legs run the Aliengoz1-Locomotion-Phase2 policy (legs only, blind MLP) on /cmd_vel
+  walk  the legs run an Aliengoz1-Locomotion policy (legs only, blind MLP) on /cmd_vel. Phase1
+        (flat ground) by default: it walks from 0.15 m/s and stops repeatably, Phase2 (rough) not
+        below ~0.3 m/s (doc/design/arm_moveit.md §12.2)
   work  the policy stops, the legs PD-hold its last targets and the trunk is clamped where it
         settled by a stiff PID wrench toward that pose (F1; trunk within ~0.3 mm / 0.2 mrad while
         welding)
@@ -93,8 +95,8 @@ parser.add_argument("--f0", action="store_true", help="Trunk fixed to the world 
 parser.add_argument("--mode", choices=["walk", "work"], default="walk", help="Mode at start (not with --f0).")
 parser.add_argument(
     "--policy",
-    default="logs/rsl_rl/aliengoz1_locomotion_phase2/2026-11-08_01-30-45/exported/policy.pt",
-    help="TorchScript leg policy (Aliengoz1-Locomotion-Phase2 export), relative to the repo root or absolute.",
+    default="logs/rsl_rl/aliengoz1_locomotion_phase1/2026-11-08_00-34-00/exported/policy.pt",
+    help="TorchScript leg policy (Aliengoz1-Locomotion-Phase1/2 export), relative to the repo root or absolute.",
 )
 parser.add_argument("--cmd_timeout", type=float, default=0.5, help="/cmd_vel older than this (s) -> zero.")
 AppLauncher.add_app_launcher_args(parser)
@@ -151,7 +153,8 @@ FOLDED = [0.0, 0.2, -0.2, 0.0, 0.0, 0.0]  # same as weld_demo.moveit_client.FOLD
 PHYSICS_DT = 0.005
 DECIMATION = 4  # policy at 50 Hz, as in training
 RENDER_EVERY = 4
-# Aliengoz1-Locomotion-Phase2 (locomotion_env_cfg.py): command limit ranges, history, scales.
+# Aliengoz1-Locomotion (locomotion_env_cfg.py): command limit ranges (Phase2's, inside Phase1's
+# 1.5 / 0.8 / 1.2), history, scales -- the same for both phases.
 CMD_LIMITS = ((-1.2, 1.2), (-0.7, 0.7), (-1.2, 1.2))
 HISTORY = 5
 ACTION_SCALE = 0.25
@@ -186,7 +189,7 @@ def robot_cfg() -> ArticulationCfg:
 
 
 class LegPolicy:
-    """The Aliengoz1-Locomotion-Phase2 policy outside its env: rebuilds the 273-d observation
+    """The Aliengoz1-Locomotion-Phase1/2 policy outside its env: rebuilds the 273-d observation
     (locomotion_env_cfg.ObservationsCfg.PolicyCfg, without noise) and applies the 12 leg actions.
 
     Terms, each with HISTORY steps oldest first (Isaac Lab's CircularBuffer) except the command:
