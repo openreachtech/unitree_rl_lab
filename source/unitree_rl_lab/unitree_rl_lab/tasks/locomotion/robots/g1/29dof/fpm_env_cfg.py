@@ -20,7 +20,8 @@ One task, trained from scratch (no phases), on top of the G1-GRU env stack:
   only). Stock distance curriculum on
   every column, promoting at 3 m instead of half a tile.
 * **Rewards.** GRU-Phase3's, with yaw tracking 1.0, action rate -0.02, joint acc -1e-7, foot
-  clearance from the highest ground near each foot, no feet off the ground on a zero command, and
+  clearance from the highest ground near each foot, no feet off the ground on a zero command (-1,
+  brought in between mean terrain levels 2 and 4), and
   no feet pushed sideways more than down on stairs, boxes and walls (`stumbling`, -10, brought in
   between mean terrain levels 3 and 5).
 * **Ledge.** Climbed with arms and knees: no undesired-contact, arm-deviation or base-height
@@ -290,6 +291,15 @@ class FpmEnvCfg(GruPhase1EnvCfg):
                 "exclude_types": LEDGE_COLS,
             },  # fmt: skip
         )
+        # standstill_feet_air: from the start it teaches not to lift the feet at all (no walking,
+        # every column stuck at level 0 by 1500 iterations); off until level 2, full at 4
+        self.curriculum.standstill_feet_air_weight = CurrTerm(
+            func=mdp.reward_weight_by_level,
+            params={
+                "term_name": "standstill_feet_air", "weight": -1.0, "start_level": 2.0, "full_level": 4.0,
+                "exclude_types": LEDGE_COLS,
+            },  # fmt: skip
+        )
 
         # -- assistive upward force, through the push term (one force write per body)
         self.events.push_robot.params["assist_max_fraction"] = 0.5
@@ -315,6 +325,7 @@ class FpmPlayEnvCfg(FpmEnvCfg):
         self.commands.base_velocity.forward_only_types = (3,)
         self.curriculum.terrain_levels = None
         self.curriculum.stumbling_weight = None
+        self.curriculum.standstill_feet_air_weight = None
         self.scene.num_envs = 45
         self.scene.terrain.max_init_terrain_level = 2
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
