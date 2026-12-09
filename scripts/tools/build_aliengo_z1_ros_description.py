@@ -54,6 +54,7 @@ NOZZLE_LENGTH = 0.04
 NOZZLE_RADIUS = 0.008
 TORCH_MASS = 0.5
 STICK_OUT = 0.015
+WIRE_RADIUS = 0.0012  # the stick-out wire, visual only (it touches the seam by design)
 
 # MID-360 mount, Go2-style (velocity_env_cfg_mid360.py GO2_L1_MOUNT / GO2_L1_ROT), moved to the
 # front of Aliengo's longer trunk (0.647 m). Provisional.
@@ -90,6 +91,7 @@ def add_torch(robot: ET.Element) -> None:
     for tag in ("visual", "collision"):
         _cylinder_x(link, tag, body, TORCH_RADIUS)
         _cylinder_x(link, tag, NOZZLE_LENGTH, NOZZLE_RADIUS, x0=body)
+    _cylinder_x(link, "visual", STICK_OUT, WIRE_RADIUS, x0=TORCH_LENGTH)
     inertial = _sub(link, "inertial")
     _sub(inertial, "origin", xyz=_fmt(TORCH_LENGTH / 2, 0, 0), rpy="0 0 0")
     _sub(inertial, "mass", value=_fmt(TORCH_MASS))

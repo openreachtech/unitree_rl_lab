@@ -1,6 +1,6 @@
 """Weld one workpiece and measure the TCP path error (doc/design/arm_moveit.md M2, §9).
 
-    ros2 run weld_demo weld_once --ros-args -p kind:=circle -p table_height:=0.40
+    ros2 run weld_demo weld_once --ros-args -p kind:=circle -p table_height:=0.05
 
 Needs move_group (aliengo_z1_moveit_config arm.launch.py hardware:=isaac) and the Isaac bridge
 (scripts/ros2/play_ros2_arm.py --target <kind>), which publishes where the workpiece is:
@@ -43,7 +43,7 @@ class WeldOnce(Node):
     def __init__(self):
         super().__init__("weld_once")
         self.declare_parameter("kind", "line")
-        self.declare_parameter("table_height", 0.40)
+        self.declare_parameter("table_height", wpc.TABLE_HEIGHT)
         # Pilz cartesian limit max_trans_vel 0.1 m/s x 0.1 = 10 mm/s (§5.4).
         self.declare_parameter("weld_scaling", 0.1)
         self.mc = MoveItClient(self)
@@ -128,26 +128,31 @@ class WeldOnce(Node):
 
         if not self.mc.clear_world():
             self.get_logger().warn("could not clear the planning scene")
-        if not self.mc.set_objects([wpc.table_box(h)] + wp.parts, W):
+        if not self.mc.set_objects([wpc.floor_box(h), wpc.table_box(h)] + wp.parts, W):
             self.get_logger().error("apply_planning_scene failed")
             return False
         path_b = [W.compose(wpc.Pose(p)).p for p in wp.path]
         self.marker(self.pub_seam, path_b, (0.1, 0.6, 1.0, 0.8), 0.003, "seam")
 
-        # Key poses in base, rolls chosen for continuity.
-        start = W.compose(wp.start)
-        approach = wpc.Pose(wpc.sub(start.p, wpc.scale(start.axis(2), APPROACH)), start.q)
-        keys = [approach, start] + [W.compose(s.goal) for s in wp.segments]
-        chosen, seed = [], READY
+        # Key poses in base, rolls chosen for continuity. The approach is the start pulled back along
+        # the torch with the same roll, so the LIN down to the start only translates.
+        keys = [W.compose(wp.start)] + [W.compose(s.goal) for s in wp.segments]
+        chosen, seed = [None], READY
         for i, k in enumerate(keys):
             r = self.best_roll(k, seed)
             if r is None:
-                self.get_logger().error(f"key pose {i} unreachable: {k.p}")
+                self.get_logger().error(f"key pose {i + 1} unreachable: {k.p}")
                 return False
             chosen.append(r[0])
             seed = r[1]
             if i == 0:
-                q_approach = r[1]
+                q_start = r[1]
+        start = chosen[1]
+        chosen[0] = wpc.Pose(wpc.sub(start.p, wpc.scale(start.axis(2), APPROACH)), start.q)
+        q_approach = self.mc.ik(chosen[0], JointState(name=ARM_JOINTS, position=q_start), timeout=0.1)
+        if q_approach is None:
+            self.get_logger().error(f"approach pose unreachable: {chosen[0].p}")
+            return False
         end = chosen[-1]
         retreat = wpc.Pose(wpc.sub(end.p, wpc.scale(end.axis(2), APPROACH)), end.q)
 
@@ -156,7 +161,8 @@ class WeldOnce(Node):
             return False
         if not self.run_step("PTP approach", [mc.joint_item(q_approach)]):
             return False
-        if not self.run_step("LIN to start", [mc.pose_item("LIN", chosen[1], 0.1)]):
+        # Joint goal: for a pose goal Pilz re-solved the end pose on another IK branch (crouched).
+        if not self.run_step("LIN to start", [mc.joint_item(q_start, 0.1, "LIN")]):
             return False
 
         items = []
@@ -186,7 +192,8 @@ class WeldOnce(Node):
             return
         pts = [p for _, p in trace]
         self.marker(self.pub_bead, pts, (1.0, 0.4, 0.0, 1.0), 0.006, "bead")
-        errs = [wpc.distance_to_path(p, path_b) for p in pts[::4]]
+        offs = [wpc.offset_to_path(p, path_b) for p in pts[::4]]
+        errs = [wpc.norm(o) for o in offs]
         dur = trace[-1][0] - trace[0][0]
         length = sum(wpc.norm(wpc.sub(b, a)) for a, b in zip(pts[:-1], pts[1:]))
         rms = math.sqrt(sum(e * e for e in errs) / len(errs))
@@ -194,6 +201,8 @@ class WeldOnce(Node):
             f" ({length / dur * 1000:.1f} mm/s); cross-track error max {max(errs) * 1000:.2f} mm,"
             f" mean {statistics.mean(errs) * 1000:.2f} mm, rms {rms * 1000:.2f} mm"
             f" -> {'PASS' if max(errs) <= 0.01 else 'FAIL'} (<= 10 mm)")
+        mean = [statistics.mean(o[i] for o in offs) * 1000 for i in range(3)]
+        log(f"  mean offset from the seam in base: ({mean[0]:+.2f}, {mean[1]:+.2f}, {mean[2]:+.2f}) mm")
 
 
 def main():

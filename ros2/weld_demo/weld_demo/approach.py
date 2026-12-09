@@ -28,12 +28,13 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
 
 
-# kind: (goal d, half-width in x) in m. reach_check, table 0.40 m, trunk 0.395 m, all of
-# y +-4 cm x yaw +-0.08 rad reached (M3, 2026-12-08).
+# kind: (goal d, half-width in x) in m, trunk crouched. reach_check (table 0.05 m, trunk 0.13 m,
+# roll_steps 12): line 0.48-0.70, square 0.53-0.59, circle 0.52-0.59; 0.53-0.58 holds at
+# y +-3.5 cm x yaw +-0.07 rad too (2026-12-09).
 WINDOWS = {
-    "line": (0.52, 0.06),
-    "square": (0.49, 0.025),
-    "circle": (0.52, 0.035),
+    "line": (0.58, 0.05),
+    "square": (0.555, 0.025),
+    "circle": (0.555, 0.025),
 }
 
 
@@ -58,10 +59,12 @@ class Approach(Node):
         p("gain", 1.5)  # 1/s, y and yaw steering
         p("settle", 1.5)  # s standing before measuring
         p("rounds", 8)
+        p("crouch_shift", 0.055)  # m the trunk moves back as it crouches (0 with --work_pose clamp)
         p("work", True)  # pin the trunk at the end
         self.g = lambda n: self.get_parameter(n).value
         d, tol = WINDOWS[self.g("kind")]
-        self.d = self.g("d") if self.g("d") >= 0 else d
+        self.d_work = self.g("d") if self.g("d") >= 0 else d
+        self.d = self.d_work - self.g("crouch_shift")  # standing goal
         self.tol_x = self.g("tol_x") if self.g("tol_x") >= 0 else tol
         self.target: PoseStamped | None = None
         self.mode: str | None = None
@@ -151,8 +154,10 @@ class Approach(Node):
             while self.mode != "work":
                 rclpy.spin_once(self, timeout_sec=0.05)
             self.wait(0.5)
+            self.d = self.d_work  # seated: W against the working distance
             e = self.error()
-            log.info(f"pinned: {self.fmt(e)}{'' if all(self.ok(e)) else '  (outside tolerance after settling)'}")
+            tail = "" if all(self.ok(e)) else "  (outside tolerance after settling)"
+            log.info(f"pinned (goal d {self.d:.3f}): {self.fmt(e)}{tail}")
         log.info(f"approach took {self.now() - t0:.1f} s sim time")
         return True
 

@@ -91,7 +91,7 @@ parser.add_argument(
 parser.add_argument("--spawn", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "YAW"))
 parser.add_argument("--target", choices=["none"] + list(wpc.MAKERS), default="none", help="Workpiece to spawn.")
 parser.add_argument("--placeable", action="store_true", help="All kinds, moved by /sim/place_target (M4).")
-parser.add_argument("--table_height", type=float, default=0.40, help="Table top above the ground (m).")
+parser.add_argument("--table_height", type=float, default=wpc.TABLE_HEIGHT, help="Table top above the ground (m).")
 parser.add_argument(
     "--target_dist", type=float, default=0.50, help="Workpiece origin W ahead of `base` along its heading (m)."
 )
@@ -101,6 +101,12 @@ parser.add_argument("--state_hz", type=float, default=200.0, help="/sim/joint_st
 parser.add_argument("--no_realtime", action="store_true", help="Do not pace the loop to wall time.")
 parser.add_argument("--f0", action="store_true", help="Trunk fixed to the world from spawn, no policy (M1/M2).")
 parser.add_argument("--mode", choices=["walk", "work"], default="walk", help="Mode at start (not with --f0).")
+parser.add_argument(
+    "--work_pose",
+    choices=["crouch", "clamp"],
+    default="crouch",
+    help="WORK: fold the legs and sit (crouch), or stand and clamp the trunk with a wrench (clamp, M3/M4).",
+)
 parser.add_argument(
     "--policy",
     default="logs/rsl_rl/aliengoz1_locomotion_phase1/2026-11-08_00-34-00/exported/policy.pt",
@@ -199,6 +205,12 @@ HISTORY = 5
 ACTION_SCALE = 0.25
 # Settling before the trunk is pinned (WALK -> WORK).
 SETTLE_LIN, SETTLE_ANG, SETTLE_HOLD, SETTLE_MAX = 0.03, 0.05, 0.5, 4.0  # m/s, rad/s, s, s
+# Crouch (--work_pose crouch): the policy stops, the leg targets blend to the folded pose (feet under
+# the hips, trunk ~0.13 m up) and back, at stiffer leg gains (at the policy's Kp 40 the folded legs
+# sank to the knees and the robot rolled over standing up).
+CROUCH_THIGH, CROUCH_CALF = 1.3, -2.6  # rad (calf limit -2.775)
+CROUCH_TIME = 1.5  # s
+CROUCH_KP, CROUCH_KD = 150.0, 4.0
 # F1 clamp on the trunk (world-frame PID wrench): N/m, N s/m, N/(m s); N m/rad, N m s/rad,
 # N m/(rad s). The gains are applied explicitly once per physics step, so P and D stay well below
 # the step's stability limit (2e4 / 300 on rotation diverged); the integral removes what the arm's
@@ -563,7 +575,8 @@ class ArmBridge(Node):
 
 
 class Modes:
-    """walk / settling / work / fallen (doc/design/arm_moveit.md §6). --f0 is always work."""
+    """walk / settling (/ sitting) / work (/ rising) / fallen (doc/design/arm_moveit.md §6).
+    --f0 is always work."""
 
     def __init__(self, robot, policy: LegPolicy | None, bridge: ArmBridge, arm_ids: list[int]):
         self.robot, self.policy, self.bridge, self.arm_ids = robot, policy, bridge, arm_ids
@@ -574,6 +587,14 @@ class Modes:
         self.still_t = 0.0
         self.settle_t = 0.0
         self.max_drift = self.max_tilt = 0.0  # largest trunk offset from the clamp pose (m, rad), §14-5
+        self.blend: tuple[torch.Tensor, torch.Tensor] | None = None  # leg targets from -> to (crouch)
+        self.blend_t = 0.0
+        self.stand_hold: torch.Tensor | None = None  # the policy's standing leg targets, to rise to
+        if policy is not None:
+            names = robot.joint_names
+            self.crouch = torch.tensor([[0.0 if names[i].endswith("_hip_joint") else
+                                         CROUCH_THIGH if names[i].endswith("_thigh_joint") else CROUCH_CALF
+                                         for i in policy.leg_ids]], device=robot.device)
 
     def set(self, mode: str, note: str = "") -> None:
         self.mode = mode
@@ -587,11 +608,19 @@ class Modes:
         elif req == "work" and self.mode == "walk":
             self.still_t = self.settle_t = 0.0
             self.set("settling")
-        elif req == "walk" and self.mode in ("work", "settling"):
+        elif req == "walk" and self.mode in ("work", "settling", "sitting"):
             arm = self.robot.data.joint_pos[0, self.arm_ids].tolist()
             off = max(abs(a - b) for a, b in zip(arm, FOLDED))
-            if self.mode == "work" and off > 0.1:
+            if self.mode in ("work", "sitting") and off > 0.1:
                 log(f"[WARN] /sim/mode walk refused: arm {off:.2f} rad from folded (fold it first, §6)")
+                return
+            if self.mode != "settling" and args_cli.work_pose == "crouch":
+                # to the policy's own standing targets: from its default pose (sagging to 0.27 m)
+                # the restarted policy fell
+                self.pin_pose = None
+                self.unpin()
+                self.start_blend(self.stand_hold)
+                self.set("rising")
                 return
             self.pin_pose = self.leg_hold = None
             self.unpin()
@@ -605,6 +634,9 @@ class Modes:
         d = self.robot.data
         if self.mode != "fallen" and d.projected_gravity_b[0, 2] > -0.5:
             self.set("fallen")  # tilted beyond 60 deg; the demo resets the sim (§13)
+        if self.mode in ("sitting", "rising"):
+            self.step_blend(dt)
+            return None
         if self.mode not in ("walk", "settling"):
             return None
         if self.mode == "walk":
@@ -617,16 +649,67 @@ class Modes:
             if self.still_t >= SETTLE_HOLD or self.settle_t >= SETTLE_MAX:
                 if self.still_t < SETTLE_HOLD:
                     log("[WARN] trunk did not settle within %.1f s; pinning anyway" % SETTLE_MAX)
-                self.pin_pose = torch.cat([d.root_pos_w, d.root_quat_w], dim=-1).clone()
                 # the policy's last targets, not the joint positions: those sit below the targets
                 # by the load, and holding them would leave the legs limp
                 self.leg_hold = (self.policy.default + ACTION_SCALE * self.policy.action).clone()
-                self.max_drift = self.max_tilt = 0.0
-                self.int_lin = torch.zeros(1, 3, device=d.joint_pos.device)
-                self.int_rot = torch.zeros(1, 3, device=d.joint_pos.device)
+                if args_cli.work_pose == "crouch":
+                    # blend from the joint positions: the stiffer gains at the policy's targets
+                    # jerked the trunk up 3 cm
+                    self.stand_hold = self.leg_hold
+                    self.leg_hold = d.joint_pos[:, self.policy.leg_ids].clone()
+                    self.leg_gains(True)
+                    self.start_blend(self.crouch)
+                    self.set("sitting")
+                    return None
+                self.clamp_here()
                 self.set("work")
                 return None
         return self.policy.step(torch.tensor([cmd], device=d.joint_pos.device))
+
+    def clamp_here(self) -> None:
+        """Start the F1 clamp at the trunk's current pose."""
+        d = self.robot.data
+        self.pin_pose = torch.cat([d.root_pos_w, d.root_quat_w], dim=-1).clone()
+        self.max_drift = self.max_tilt = 0.0
+        self.int_lin = torch.zeros(1, 3, device=d.joint_pos.device)
+        self.int_rot = torch.zeros(1, 3, device=d.joint_pos.device)
+
+    def leg_gains(self, stiff: bool) -> None:
+        for name in ("legs_hip_thigh", "legs_calf"):
+            act = self.robot.actuators[name]
+            act.stiffness[:] = CROUCH_KP if stiff else act.cfg.stiffness
+            act.damping[:] = CROUCH_KD if stiff else act.cfg.damping
+
+    def start_blend(self, to: torch.Tensor) -> None:
+        """Held leg targets from leg_hold to `to` over CROUCH_TIME (smoothstep)."""
+        self.blend, self.blend_t, self.still_t = (self.leg_hold.clone(), to.clone()), 0.0, 0.0
+
+    def step_blend(self, dt: float) -> None:
+        """sitting / rising at 50 Hz; once there and the trunk is quiet: sitting -> work, rising -> walk."""
+        d = self.robot.data
+        self.blend_t += dt
+        a = min(1.0, self.blend_t / CROUCH_TIME)
+        a = a * a * (3.0 - 2.0 * a)
+        self.leg_hold = self.blend[0] + a * (self.blend[1] - self.blend[0])
+        if self.blend_t < CROUCH_TIME:
+            return
+        quiet = (d.root_lin_vel_b[0].norm() < SETTLE_LIN) and (d.root_ang_vel_b[0].norm() < SETTLE_ANG)
+        self.still_t = self.still_t + dt if quiet else 0.0
+        if self.still_t < SETTLE_HOLD and self.blend_t < CROUCH_TIME + SETTLE_MAX:
+            return
+        if self.still_t < SETTLE_HOLD:
+            log(f"[WARN] trunk not quiet {SETTLE_MAX:.1f} s after {self.mode}; going on")
+        self.blend = None
+        if self.mode == "sitting":
+            # clamped too: on the folded legs alone the trunk pitched 30 mrad as the arm reached out
+            # (9 mm at the TCP)
+            self.clamp_here()
+            self.set("work", "(crouched) ")
+        else:
+            self.pin_pose = self.leg_hold = None
+            self.leg_gains(False)
+            self.policy.restart()
+            self.set("walk", "(stood up) ")
 
     def pin(self) -> None:
         """Every physics step in work (F1): a stiff spring-damper wrench on the trunk toward the
@@ -676,7 +759,8 @@ class Modes:
         jp = d.joint_pos.clone()
         jp[:, legs] = d.default_joint_pos[:, legs]
         self.robot.write_joint_state_to_sim(jp, torch.zeros_like(jp))
-        self.pin_pose = self.leg_hold = None
+        self.pin_pose = self.leg_hold = self.blend = None
+        self.leg_gains(False)
         self.unpin()
         self.policy.restart()
         self.set("walk", "(reset: stood up in place) ")

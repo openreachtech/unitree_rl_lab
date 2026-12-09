@@ -69,7 +69,9 @@ def _launch(context):
         Node(
             package="controller_manager",
             executable="spawner",
-            arguments=["joint_state_broadcaster", "arm_controller", "--controller-manager", "/controller_manager"],
+            # On sim time the controller manager answers only once Isaac publishes /clock: wait for it.
+            arguments=["joint_state_broadcaster", "arm_controller", "--controller-manager", "/controller_manager",
+                       "--controller-manager-timeout", "120", "--service-call-timeout", "120"],
         ),
         Node(
             package="moveit_ros_move_group",

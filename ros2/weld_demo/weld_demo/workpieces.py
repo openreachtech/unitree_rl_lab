@@ -33,6 +33,8 @@ Quat = tuple[float, float, float, float]  # (w, x, y, z)
 # robot can get close to the workpiece without its legs hitting the table.
 TABLE_SIZE: Vec = (0.40, 0.60, 0.0)  # x, y; z (height) is set by the caller
 TABLE_NEAR_EDGE = 0.12
+# Table top above the ground: plates on the floor, welded crouched (§6). 0.40 standing (M2-M4).
+TABLE_HEIGHT = 0.05
 WORK_ANGLE_DEG = 45.0
 
 
@@ -176,6 +178,14 @@ def with_roll(p: Pose, roll: float) -> Pose:
     return Pose(p.p, quat_mul(p.q, (math.cos(roll / 2), 0.0, 0.0, math.sin(roll / 2))))
 
 
+FLOOR_MARGIN = 0.02  # m below the ground, clear of the feet and a slightly tilted trunk
+
+
+def floor_box(height: float) -> Box:
+    """The ground around the table and robot, for planning only (Isaac has its own)."""
+    return Box("floor", (2.4, 2.4, 0.01), Pose((-0.3, 0.0, -height - FLOOR_MARGIN - 0.005)))
+
+
 def table_box(height: float) -> Box:
     """The table under W: top at W z = 0, near (robot-side) edge TABLE_NEAR_EDGE in front of W."""
     lx, ly, _ = TABLE_SIZE
@@ -271,13 +281,14 @@ def make(kind: str) -> Workpiece:
     return MAKERS[kind]()
 
 
-def distance_to_path(p: Vec, path: list[Vec]) -> float:
-    """Distance from p to a densely sampled polyline (point-to-segment)."""
-    best = float("inf")
+def offset_to_path(p: Vec, path: list[Vec]) -> Vec:
+    """p minus its nearest point on a densely sampled polyline."""
+    best, off = float("inf"), (0.0, 0.0, 0.0)
     for a, b in zip(path[:-1], path[1:]):
         ab = sub(b, a)
         L2 = dot(ab, ab)
         t = 0.0 if L2 == 0 else max(0.0, min(1.0, dot(sub(p, a), ab) / L2))
-        d = norm(sub(p, add(a, scale(ab, t))))
-        best = min(best, d)
-    return best
+        o = sub(p, add(a, scale(ab, t)))
+        if norm(o) < best:
+            best, off = norm(o), o
+    return off

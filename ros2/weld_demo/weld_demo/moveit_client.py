@@ -157,8 +157,9 @@ class MoveItClient:
         return r
 
     @staticmethod
-    def joint_item(q: list[float], scaling: float = 0.3) -> MotionSequenceItem:
-        r = MoveItClient._req("PTP", scaling)
+    def joint_item(q: list[float], scaling: float = 0.3, planner: str = "PTP") -> MotionSequenceItem:
+        """PTP (or LIN: Cartesian straight line to the pose of these joints) to a joint goal."""
+        r = MoveItClient._req(planner, scaling)
         r.goal_constraints = [
             Constraints(joint_constraints=[
                 JointConstraint(joint_name=n, position=v, tolerance_above=1e-3, tolerance_below=1e-3, weight=1.0)

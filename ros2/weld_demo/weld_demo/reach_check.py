@@ -31,14 +31,13 @@ APPROACH = 0.03
 class ReachCheck(Node):
     def __init__(self):
         super().__init__("reach_check")
-        self.declare_parameter("heights", [0.30, 0.40, 0.50])
+        self.declare_parameter("heights", [wpc.TABLE_HEIGHT])
         self.declare_parameter("distances", [0.50, 0.55, 0.60, 0.65])
         self.declare_parameter("lateral", [0.0])  # W's y in `base` (m)
         self.declare_parameter("yaws", [0.0])  # W's yaw in `base` (rad)
         self.declare_parameter("kinds", ["line", "square", "circle"])
-        # World height of `base` while working: 0.42 m in F0 (spawn height), ~0.395 m standing on the
-        # walking policy (F1, M3).
-        self.declare_parameter("base_height", 0.42)
+        # World height of `base` while working: 0.13 m crouched; 0.395 m standing (M3), 0.42 m in F0.
+        self.declare_parameter("base_height", 0.13)
         # Search the torch roll (free: the torch is round) in this many steps, nearest-first to the
         # previous pose's roll. 1 = keep x along the travel direction.
         self.declare_parameter("roll_steps", 1)
@@ -90,7 +89,7 @@ class ReachCheck(Node):
                         cells = []
                         for k in kinds:
                             wp = wpc.make(k)
-                            self.mc.set_objects([wpc.table_box(h)] + wp.parts, w)
+                            self.mc.set_objects([wpc.floor_box(h), wpc.table_box(h)] + wp.parts, w)
                             ok, n, jump = self.seam_ok(wp, w)
                             cells.append(f"{ok:>3}/{n:<3} jump {jump:4.2f}")
                         log(f"{h:5.2f} {d:5.2f} {y:+5.2f} {yaw:+5.2f}  " + "  ".join(f"{c:>18}" for c in cells))
