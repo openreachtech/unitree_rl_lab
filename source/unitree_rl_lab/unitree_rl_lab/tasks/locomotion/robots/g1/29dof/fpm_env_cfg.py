@@ -101,7 +101,7 @@ FPM_TERRAIN_CFG = PHASE2_TERRAIN_CFG.replace(
         # square rings: a wall every 1.25 m whichever way the robot walks, so no special rules
         "wall": mdp.MeshThinWallTerrainCfg(
             proportion=1.0,
-            wall_height_range=(0.05, 0.25),
+            wall_height_range=(0.05, 0.35),  # the testbench T-walls are ~30 cm
             wall_thickness_range=(0.15, 0.03),
             wall_spacing=1.25,
             platform_width=2.0,
