@@ -11,11 +11,17 @@
 //   rt/fpm/map   PointCloud2, odom: the m x m grid as (x, y, z) points, x outer
 //   rt/fpm/pose  PoseStamped, odom -> pelvis
 // Without a map younger than kMaxAge the patches read flat ground (0), with a warning.
+//
+// For the MuJoCo viewer (unitree_mujoco draws them green / red against the true terrain):
+//   rt/fpm/patches  PointCloud2, the 2 k^2 points read this step as float32 (x, y, z): x, y in
+//                   the yaw-aligned pelvis frame, z the ground height the map gave, minus pelvis z.
+//                   Not sent while there is no map.
 
 #pragma once
 
 #include <unitree/idl/ros2/PointCloud2_.hpp>
 #include <unitree/idl/ros2/PoseStamped_.hpp>
+#include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
 #include <spdlog/spdlog.h>
 #include "onnxruntime_cxx_api.h"
@@ -119,6 +125,25 @@ private:
     std::shared_ptr<unitree::robot::ChannelSubscriber<geometry_msgs::msg::dds_::PoseStamped_>> pose_sub_;
 };
 
+/// The points the patches read, for the sim viewer (rt/fpm/patches; see the top of this file).
+inline void publish_patch_points(const std::vector<float>& xyz)
+{
+    static auto pub = [] {
+        auto p = std::make_shared<unitree::robot::ChannelPublisher<sensor_msgs::msg::dds_::PointCloud2_>>("rt/fpm/patches");
+        p->InitChannel();
+        return p;
+    }();
+    sensor_msgs::msg::dds_::PointCloud2_ msg;
+    msg.height(1);
+    msg.width(uint32_t(xyz.size() / 3));
+    msg.point_step(12);
+    msg.row_step(uint32_t(xyz.size() * 4));
+    msg.is_dense(true);
+    msg.data().resize(xyz.size() * 4);
+    std::memcpy(msg.data().data(), xyz.data(), xyz.size() * 4);
+    pub->Write(msg);
+}
+
 /// The foothold prediction model: x (1, n) -> footholds (1, 4).
 class FootholdModel
 {
@@ -191,8 +216,9 @@ REGISTER_OBSERVATION(foothold_patches)
     const float c = std::cos(map.yaw), s = std::sin(map.yaw);
     const int cx0 = int(std::nearbyint(map.x0 / res)), cy0 = int(std::nearbyint(map.y0 / res));
 
-    std::vector<float> out;
+    std::vector<float> out, points;
     out.reserve(2 * (2 + k * k));
+    points.reserve(2 * k * k * 3);
     for (int f = 0; f < 2; ++f)
     {
         out.push_back(foot[2 * f]);
@@ -208,9 +234,11 @@ REGISTER_OBSERVATION(foothold_patches)
                 const int ix = std::clamp(int(std::nearbyint(ox / res)) - cx0, 0, map.m - 1);
                 const int iy = std::clamp(int(std::nearbyint(oy / res)) - cy0, 0, map.m - 1);
                 out.push_back(map.pz - map.z[ix * map.m + iy] - offset);
+                points.insert(points.end(), {bx, by, map.z[ix * map.m + iy] - map.pz});
             }
         }
     }
+    if (map.ok) fpm::publish_patch_points(points);
     return out;
 }
 
